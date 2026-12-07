@@ -1,0 +1,32 @@
+HD textures (optional): what "Build HD textures" in the launcher downloads and uses
+====================================================================================
+
+Nothing listed here is in the release. The launcher's "Build HD textures..." (tools\dw8_hd_textures.py)
+downloads these files into data\hdtools\ only after you agree in its dialog, each from its
+publisher, and keeps a file only if its size and SHA-256 match the values pinned in that tool.
+The HD textures themselves are made on your PC from your own game files and stay there
+(data\user\textures\hd\); no upscaled game picture is distributed with the port.
+
+1. ncnn 1.0.20261020 (about 7 MB)
+   Tencent's neural-network inference library (Vulkan: NVIDIA, AMD and Intel graphics cards).
+   License: BSD 3-Clause, with the notices of its parts: ncnn-LICENSE.txt in this folder.
+   From: the official wheel on PyPI, https://pypi.org/project/ncnn/1.0.20261020/
+         (source: https://github.com/Tencent/ncnn)
+   For the release's Python 3.15: ncnn-1.0.20261020-cp315-cp315-win_amd64.whl, 7,338,590 bytes,
+   SHA-256 88b831ae1208a70cfbbc2003933619c65cd8ccca5dc6bd31872fe525ac29a975
+
+2. 4x-UltraSharp (about 34 MB)
+   An image upscaling model (ESRGAN) by Kim2091.
+   License: Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International
+            (CC BY-NC-SA 4.0), https://creativecommons.org/licenses/by-nc-sa/4.0/
+            You must credit the author, may not use it commercially, and must share
+            adaptations under the same license. It is licensed to you by its author, not under
+            this port's license.
+   From: the author's repository, https://huggingface.co/Kim2091/UltraSharp
+         (commit 920fe218c211f831b43cb30327f203e2b59f5dab, folder NCNN, unmodified)
+   NCNN/4x-UltraSharp-fp16.bin    33,424,520 bytes
+       SHA-256 713ce69a8642b1907cc24da7573560dcc933faf0c74e48ab0b3b379245618701
+   NCNN/4x-UltraSharp-fp16.param  165,579 bytes
+       SHA-256 0332002123306541c803cd675280eee7f9cdd96f0804a47129f86ebbf9ed4174
+
+This project is not affiliated with or endorsed by Tencent or Kim2091.

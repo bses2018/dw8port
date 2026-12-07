@@ -1,0 +1,9 @@
+# DW8 ground layer key -> DW3 Remastered material (checked in game). Used by dw3r_ground.py before automatic matching.
+# Chang Shan (user approved 2026-10-21)
+1779ce59830dd926	DW3CE_RE/Content/Stage/Megascans/Surfaces/Gravel_Ground_xd1hbch/T_Gravel_Ground_xd1hbch_4K_D.uasset
+992df8e69babb195	DW3CE_RE/Content/Stage/Landscape/S00/Texture_test/Base/T_Rocky_Forest_Floor_vl1jbbtlw_8K_D.uasset
+65e5c737491f5a76	DW3CE_RE/Content/Stage/Megascans/Surfaces/Forest_Floor_vl1lbaolw/T_Forest_Floor_vl1lbaolw_4K_D.uasset
+# Xu Province snow (assigned by hand 2026-10-21; matcher scored them low)
+f5a7b8d9e07b558c	DW3CE_RE/Content/Stage/Megascans/Surfaces/Fresh_Windswept_Snow_uhrkaisdy/T_Fresh_Windswept_Snow_uhrkaisdy_4K_D.uasset
+ef288f6307809868	DW3CE_RE/Content/Stage/Megascans/Surfaces/Fresh_Windswept_Snow_uhrkaisdy/T_Fresh_Windswept_Snow_uhrkaisdy_4K_D.uasset
+708e52de01220078	DW3CE_RE/Content/Stage/Megascans/Surfaces/Windswept_Snowy_Stones_tdloaf1r/T_Windswept_Snowy_Stones_tdloaf1r_4K_D1.uasset

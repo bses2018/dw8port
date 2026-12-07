@@ -1,0 +1,80 @@
+{
+  "name": "redhare_dw3r",
+  "title": "Red Hare from DYNASTY WARRIORS 3: Complete Edition Remastered (H0059_HORSE2)",
+  "notes": [
+    "Everything here was found on the first swap (STATUS.md 'Red Hare model swap'); the scripts are generic.",
+    "Bones: DW3R SK_* -> DW8 bone_N by hierarchy and rest position; physics chains (C002_LINE*) follow their nearest mapped ancestor."
+  ],
+  "source": {
+    "game": "dw3r",
+    "mesh_package": "DW3CE_RE/Content/Character/04_Animal/H0059_HORSE2/Mesh/H0059_HORSE2",
+    "texture_dir": "DW3CE_RE/Content/Character/04_Animal/H0059_HORSE2/Texture",
+    "texture_prefix": "H0059_HORSE2_",
+    "common_texture_dir": "DW3CE_RE/Content/Character/98_Texture",
+    "unit_scale": 100.0,
+    "decimate": 1.0
+  },
+  "target": {
+    "archive": "LINKDATA1",
+    "entry": 960,
+    "texture_key_hint": "a66d7386a215364b",
+    "lateral_axis": [1.0, 0.0, 0.0],
+    "width_ratio": 1.0637618731,
+    "keep_parts": true,
+    "hidden_parts": [],
+    "hide_point_bone": "bone_2"
+  },
+  "bones": {
+    "frames": {
+      "SK_Hips": ["bone_2", "SK_Spine02", "bone_12"],
+      "SK_Spine01": ["bone_11", "SK_Spine02", "bone_12"],
+      "SK_Spine02": ["bone_12", "SK_Neck01", "bone_14"],
+      "SK_Neck01": ["bone_14", "SK_Neck02", "bone_15"],
+      "SK_Neck02": ["bone_15", "SK_Head", "bone_16"],
+      "SK_Head": ["bone_16", "SK_F_Chin", "bone_31"]
+    },
+    "chains": [
+      {"source": ["SK_L_Shoulder", "SK_L_Arm", "SK_L_ForeArm", "SK_L_Hand", "SK_L_Index01", "SK_L_Index02"],
+       "target": ["bone_17", "bone_19", "bone_21", "bone_23", "bone_25", "bone_42"]},
+      {"source": ["SK_R_Shoulder", "SK_R_Arm", "SK_R_ForeArm", "SK_R_Hand", "SK_R_Index01", "SK_R_Index02"],
+       "target": ["bone_18", "bone_20", "bone_22", "bone_24", "bone_26", "bone_43"]},
+      {"source": ["SK_L_UpLeg", "SK_L_Leg", "SK_L_Foot", "SK_L_Toe01", "SK_L_Toe02"],
+       "target": ["bone_3", "bone_5", "bone_7", "bone_9", "bone_44"]},
+      {"source": ["SK_R_UpLeg", "SK_R_Leg", "SK_R_Foot", "SK_R_Toe01", "SK_R_Toe02"],
+       "target": ["bone_4", "bone_6", "bone_8", "bone_10", "bone_45"]}
+    ],
+    "leaves": {
+      "SK_F_Chin": "bone_31", "SK_R_Ear": "bone_41", "SK_L_Ear": "bone_40",
+      "SK_ForeLock01": "bone_32", "SK_ForeLock02": "bone_32",
+      "SK_Mane01": "bone_15", "SK_Mane02": "bone_15", "SK_Mane03": "bone_14", "SK_Mane04": "bone_14",
+      "SK_Tail01": "bone_27", "SK_Tail02": "bone_27", "SK_Tail03": "bone_27", "SK_Tail04": "bone_27",
+      "SK_R_Reins": "bone_39", "SK_L_Reins": "bone_38", "SK_Saddle": "bone_12"
+    },
+    "default": "SK_Hips"
+  },
+  "bends": [
+    {"comment": "DW3R's tail rests straight out (its physics lets it fall): bake a hang along a curve.",
+     "bones_prefix": "SK_Tail", "root": "SK_Tail01", "start_deg": 10.0, "end_deg": 85.0, "length": 60.0}
+  ],
+  "parts": [
+    {"submesh": 0, "fold": {"bone_27": "bone_2", "bone_38": "bone_12", "bone_39": "bone_12"}},
+    {"submesh": 1, "bones": ["bone_27", "bone_38", "bone_39"], "threshold": 0.5,
+     "fold": {"bone_27": "bone_2"}, "unknown": "bone_2",
+     "comment": "tail + reins on DW8's tail-root / reins piece (palette bone_2 / 27 / 38 / 39); the tail rides on the hips (DW8's animations lift bone_27)"}
+  ],
+  "two_sided": {"alpha_below": 250},
+  "hair": {"zero": ["fWidth", "fDensity"], "transparent": ["vRootColor", "vTipColor", "vSpecColor"]},
+  "textures": [
+    {"slot": 0, "format": "BC3_UNORM", "source": "alb"},
+    {"slot": 1, "format": "BC1_UNORM", "source": "nml", "details": [
+      {"mask": "dt_iron00", "normal": "00_iron/DetailMap_ironv_iron17_v6", "tiling": 30},
+      {"mask": "dt_leather00", "normal": "01_leather/DetailMap_leather_02", "tiling": 30},
+      {"mask": "dt_clothdirt", "normal": "02_cloth/DetailMap_linen_05_02", "tiling": 40},
+      {"mask": "dt_leather01", "normal": "06_fur/DetailMap_Fur01_nml", "tiling": 20},
+      {"mask": "dt_leather02", "normal": "06_fur/DetailMap_Fur01_nml", "tiling": 20}]},
+    {"slot": 2, "format": "BC1_UNORM", "constant": [210, 210, 210],
+     "comment": "DW8 multiplies by this baked shading; DW3R's orm.R made the horse black"},
+    {"slot": 3, "format": "BC1_UNORM", "lerp": {"by": "orm", "channel": 2, "from": [31, 5, 0], "to": [156, 8, 251]},
+     "comment": "DW8 specular / metal colour, measured on DW8's own Red Hare (coat / armour)"}
+  ]
+}

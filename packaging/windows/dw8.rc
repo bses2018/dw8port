@@ -1,0 +1,31 @@
+#include <winuser.h>
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "dw8.manifest"
+// The first icon is the one Explorer and the game window show.
+1 ICON "../../launcher/dw8.ico"
+
+// Version information shown in Explorer (Properties > Details) and Task Manager.
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "dw8port"
+            VALUE "FileDescription", "Dynasty Warriors 8: Xtreme Legends"
+            VALUE "FileVersion", "0.1.0"
+            VALUE "InternalName", "DynastyWarriors8"
+            VALUE "OriginalFilename", "DynastyWarriors8.exe"
+            VALUE "ProductName", "DYNASTY WARRIORS 8: Xtreme Legends Complete Edition (PC port)"
+            VALUE "ProductVersion", "0.1.0"
+            VALUE "Comments", "Native port of the PS4 version (CUSA00365). No game files included. Not affiliated with KOEI TECMO GAMES or Sony Interactive Entertainment."
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
