@@ -736,6 +736,7 @@ void LauncherSettings::Load(const IniFile& ini) {
     physics120 = ini.Get("physics120", "0");
     shader_prebuild = ini.GetInt("shader_prebuild", 1) != 0;
     frame_stats = ini.GetInt("frame_stats", 1) != 0;
+    shared_buffers = ini.GetInt("shared_buffers", 1) != 0;
     close_on_play = ini.GetInt("close_on_play", 0) != 0;
     page = ini.GetInt("page", 0);
 }
@@ -748,6 +749,7 @@ void LauncherSettings::Store(IniFile& ini) const {
     ini.Set("physics120", physics120);
     ini.Set("shader_prebuild", shader_prebuild ? "1" : "0");
     ini.Set("frame_stats", frame_stats ? "1" : "0");
+    ini.Set("shared_buffers", shared_buffers ? "1" : "0");
     ini.Set("close_on_play", close_on_play ? "1" : "0");
     ini.Set("page", std::to_string(page));
 }
@@ -1087,6 +1089,9 @@ LaunchResult Launch(const Paths& paths, const LauncherSettings& s, bool restarte
             if (eq != std::string::npos && eq > 0) env[Widen(item.substr(0, eq))] = Widen(item.substr(eq + 1));
         }
     }
+    // The fire fix (shared GPU memory) is on in the game unless UC_SHARED_BUFFERS=0; a value set
+    // in the environment or in the extra variables wins over the launcher setting.
+    if (!s.shared_buffers && env.find(L"UC_SHARED_BUFFERS") == env.end()) env[L"UC_SHARED_BUFFERS"] = L"0";
     const fs::path game = s.game_dir.empty() ? paths.DefaultGame() : TextPath(s.game_dir);
     const GameInfo info = CheckGame(game);
     if (game.empty()) return fail("choose the game folder (CUSA00365) on the Game folder page");

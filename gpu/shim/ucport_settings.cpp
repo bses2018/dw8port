@@ -122,6 +122,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         }
     } else if (key == "vrr") {
         v.vrr = i != 0;
+    } else if (key == "vsync") {
+        v.vsync = i != 0;
     } else if (key == "fullscreen") {
         v.fullscreen = i != 0;
     } else if (key == "button_icons") {
@@ -225,6 +227,7 @@ void Load() {
     v.startup_live_resolution = v.live_resolution;
     v.startup_frame_rate = v.frame_rate;
     v.startup_vrr = v.vrr;
+    v.startup_vsync = v.vsync;
     if (const char* env = std::getenv("UC_FULLSCREEN"); env && env[0]) {
         v.fullscreen = env[0] == '1';
     }
@@ -254,6 +257,15 @@ unsigned LiveFrameLimit() {
     }
     const int fps = FrameRates[Get().frame_rate];
     return unsigned(fps);
+}
+
+const char* PresentMode() {
+    if (const char* env = std::getenv("UC_PRESENT_MODE"); env && env[0]) {
+        return env;
+    }
+    // dw8port: V-Sync shows each frame at a refresh (no tearing without G-Sync / FreeSync).
+    // Off: Immediate, see EmulatorSettingsImpl::GetPresentMode.
+    return Get().startup_vsync ? "Fifo" : "Immediate";
 }
 
 void ConfigureUpscalerSupport(bool fsr4, bool fsr411) {
@@ -316,7 +328,8 @@ bool ResolutionNeedsRestart() {
         return true;
     }
     // dw8port: the frame rate is a game patch at start too (boot.sh reads frame_rate and vrr).
-    if (v.frame_rate != v.startup_frame_rate || v.vrr != v.startup_vrr) {
+    if (v.frame_rate != v.startup_frame_rate || v.vrr != v.startup_vrr ||
+        v.vsync != v.startup_vsync) {
         return true;
     }
     // DLSS renders the scene at the preset's size: a patch applied at start too.
@@ -442,6 +455,7 @@ void Save() {
     std::fprintf(file, "hd_textures=%d\n", int(v.hd_textures.load()));
     std::fprintf(file, "dw3r_textures=%d\n", int(v.dw3r_textures.load()));
     std::fprintf(file, "vrr=%d\n", int(v.vrr.load()));
+    std::fprintf(file, "vsync=%d\n", int(v.vsync.load()));
     // Read by patches.py at start.
     for (int e = 0; e < EffectCount; ++e) {
         std::fprintf(file, "%s=%d\n", Effects[e].key, int(v.effects[e].load()));

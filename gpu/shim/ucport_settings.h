@@ -123,6 +123,7 @@ struct Values {
     std::atomic<int> debug_view{DebugNone};
     std::atomic<bool> show_fps{false};
     std::atomic<bool> vrr{false}; ///< dw8port: G-Sync / VRR (VrrMargin below the frame rate)
+    std::atomic<bool> vsync{false}; ///< dw8port: V-Sync (Fifo presentation; off: Immediate)
     /// Uncharted fixes: no depth of field (its mask pass is cleared, ucport_passes.h).
     std::atomic<bool> no_dof{false};
     /// The game's own render options (ucport_game.h, same order): false forces one off.
@@ -173,6 +174,7 @@ struct Values {
     int startup_live_resolution = 0;
     int startup_frame_rate = 0;
     bool startup_vrr = false;
+    bool startup_vsync = false;
 };
 
 Values& Get();
@@ -191,6 +193,9 @@ bool ResolutionNeedsRestart();
 unsigned StartupVblankHz();
 /// Present-thread frame limit, live: UC_FPS_LIMIT, else the menu's cap (0 = none).
 unsigned LiveFrameLimit();
+/// dw8port: the swapchain's present mode: UC_PRESENT_MODE, else Fifo with the V-Sync setting
+/// (as the game started), else Immediate.
+const char* PresentMode();
 /// Writes the file (menu changes).
 void Save();
 /// dw8port: the upscaler and preset that the anti-aliasing choice stands for (each frame).

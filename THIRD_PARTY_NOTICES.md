@@ -13,6 +13,7 @@ Interactive Entertainment; players supply their own dump of the game.
 | [Supermedo's Windows port](https://github.com/Supermedo/bloodborne_pc) and [uncharted_pc](https://github.com/Supermedo/uncharted_pc) | The Windows build, launcher ideas, frame generation and the Uncharted port this DW8 port was forked from | GPL-2.0-or-later |
 | [shadPS4-Bloodborne-DLSS-FSR](https://github.com/IFreemz/shadPS4-Bloodborne-DLSS-FSR) by IFreemz | The original DLSS bridge (`gpu/dlss_bridge`) | MIT |
 | [OCTR-NitroFueled-PC](https://github.com/Ryu7w7/OCTR-NitroFueled-PC) by Ryu7w7 | The design of the launcher window (`launcher/windows`) | GPL-2.0-or-later |
+| [dw8xl-pc-port](https://github.com/worrycloud23/dw8xl-pc-port) by worrycloud23 | The shared guest memory fix for the fire effects (`gpu/shadps4/video_core/buffer_cache/buffer_cache_shared.cpp` and its hooks), adapted | GPL-2.0-or-later |
 | [zmod](https://github.com/Fragonite/zmod) by Fragonite | Reference for how the PC version's frame-time scaling behaves (no code copied) | - |
 
 ## Libraries

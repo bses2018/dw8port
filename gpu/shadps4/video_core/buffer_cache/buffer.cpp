@@ -76,6 +76,10 @@ void UniqueBuffer::Destroy() {
     } else if (buffer) {
         device.destroyBuffer(buffer);
     }
+    if (memory) { // ucport: imported host memory
+        device.freeMemory(memory);
+        memory = VK_NULL_HANDLE;
+    }
     buffer = VK_NULL_HANDLE;
     allocation = VK_NULL_HANDLE;
     bda_addr = 0;
@@ -149,6 +153,86 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
         }
         is_coherent = property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
+}
+
+// ucport: from dw8xl-pc-port f4dfa33 (Copyright the dw8xl-pc-port authors, GPL-2.0-or-later).
+// If stream-out as transform feedback is ported (their a0dd480), this usage needs the transform
+// feedback buffer bits as well (their GuestBufferUsage).
+Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes_,
+               void* host_pointer)
+    : cpu_addr{cpu_addr_}, size_bytes{size_bytes_}, is_coherent{true},
+      mem_type{MemoryType::HostCached}, buffer{instance.GetDevice(), instance.GetAllocator()} {
+    const auto device = instance.GetDevice();
+    constexpr auto handle_type = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+    const vk::ExternalMemoryBufferCreateInfo external_ci = {.handleTypes = handle_type};
+    const vk::BufferCreateInfo buffer_ci = {
+        .pNext = &external_ci,
+        .size = size_bytes,
+        .usage = AllFlags,
+        .sharingMode = vk::SharingMode::eExclusive,
+    };
+    const auto [host_result, host_props] =
+        device.getMemoryHostPointerPropertiesEXT(handle_type, host_pointer);
+    const auto [buffer_result, handle] = device.createBuffer(buffer_ci);
+    if (host_result != vk::Result::eSuccess || buffer_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Host memory import {:#x}+{:#x}: {} / {}", cpu_addr, size_bytes,
+                  vk::to_string(host_result), vk::to_string(buffer_result));
+        if (buffer_result == vk::Result::eSuccess) {
+            device.destroyBuffer(handle);
+        }
+        return;
+    }
+    const auto reqs = device.getBufferMemoryRequirements(handle);
+    const u32 types = reqs.memoryTypeBits & host_props.memoryTypeBits;
+    const auto& props = instance.GetMemoryProperties();
+    std::optional<u32> type;
+    for (u32 i = 0; i < props.memoryTypeCount; ++i) {
+        if (!((types >> i) & 1)) {
+            continue;
+        }
+        // Cached first: the GPU then snoops the CPU's caches (the CPU writes this memory).
+        if (!type ||
+            (props.memoryTypes[i].propertyFlags & vk::MemoryPropertyFlagBits::eHostCached)) {
+            type = i;
+        }
+    }
+    if (!type) {
+        LOG_ERROR(Render_Vulkan,
+                  "Host memory import {:#x}: no memory type (buffer {:#x}, host {:#x})", cpu_addr,
+                  reqs.memoryTypeBits, host_props.memoryTypeBits);
+        device.destroyBuffer(handle);
+        return;
+    }
+    const vk::ImportMemoryHostPointerInfoEXT import_info = {
+        .handleType = handle_type,
+        .pHostPointer = host_pointer,
+    };
+    const vk::MemoryAllocateFlagsInfo flags_info = {
+        .pNext = &import_info,
+        .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
+    };
+    const vk::MemoryAllocateInfo alloc_info = {
+        .pNext = &flags_info,
+        .allocationSize = size_bytes,
+        .memoryTypeIndex = *type,
+    };
+    const auto [alloc_result, memory] = device.allocateMemory(alloc_info);
+    if (alloc_result != vk::Result::eSuccess) {
+        LOG_ERROR(Render_Vulkan, "Host memory import {:#x}+{:#x}: {}", cpu_addr, size_bytes,
+                  vk::to_string(alloc_result));
+        device.destroyBuffer(handle);
+        return;
+    }
+    if (device.bindBufferMemory(handle, memory, 0) != vk::Result::eSuccess) {
+        device.freeMemory(memory);
+        device.destroyBuffer(handle);
+        return;
+    }
+    buffer.buffer = handle;
+    buffer.memory = memory;
+    buffer.bda_addr = device.getBufferAddress(vk::BufferDeviceAddressInfo{.buffer = handle});
+    Vulkan::SetObjectName(device, Handle(), "Shared guest memory {:#x}:{:#x}", cpu_addr,
+                          size_bytes);
 }
 
 void Buffer::Flush(u64 offset, u64 size) {

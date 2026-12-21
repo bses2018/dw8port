@@ -21,6 +21,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/buffer_cache.h"
+#include "video_core/buffer_cache/buffer_cache_readback.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -155,6 +156,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     bda_pagetable_buffer = std::make_unique<Buffer>(
         instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
     runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+    InitSharedBuffers(); // ucport: UC_SHARED_BUFFERS / UC_HOT_READBACK (all off by default)
 }
 
 BufferCache::~BufferCache() = default;
@@ -229,7 +231,14 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
-    if (readback_offload && !assume_locks && OffloadReadback(device_addr, size, is_write)) {
+    // ucport (shared buffers / hot readbacks): a guest thread's access that hit GPU data.
+    if (share_tracking && !assume_locks) {
+        NoteHotCpuAccess(device_addr, is_write);
+    }
+    // ucport (UC_FAULT_DOWNLOAD_KB): such writes take the wide download below.
+    const bool wide = fault_download_bytes != 0 && is_write;
+    if (readback_offload && !assume_locks && !wide &&
+        OffloadReadback(device_addr, size, is_write)) {
         return;
     }
     const auto flush_request = [this, device_addr, size, is_write] {
@@ -239,11 +248,14 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
 
         // GPU-modified ranges come as many small scattered islands,
         // so the download is widened to a window around the request
+        // ucport: from dw8xl-pc-port f4dfa33: UC_FAULT_DOWNLOAD_KB sets this window (each such
+        // download waits for the GPU; only GPU-modified bytes are copied, whatever the window).
+        const u64 window_size = fault_download_bytes ? fault_download_bytes : READBACK_WINDOW_SIZE;
         const VAddr arena_end = arena->cpu_addr + arena->size_bytes;
-        const VAddr window_start = std::max<VAddr>(
-            Common::AlignDown(device_addr, READBACK_WINDOW_SIZE), arena->cpu_addr);
+        const VAddr window_start =
+            std::max<VAddr>(Common::AlignDown(device_addr, window_size), arena->cpu_addr);
         const VAddr window_end = std::min<VAddr>(
-            std::max<VAddr>(window_start + READBACK_WINDOW_SIZE, device_addr + size), arena_end);
+            std::max<VAddr>(window_start + window_size, device_addr + size), arena_end);
         DownloadMemory(arena, window_start, window_end - window_start);
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
@@ -280,16 +292,7 @@ u64 BufferCache::CollectDownloads(const Buffer* arena, VAddr device_addr, u64 si
     return total_size_bytes;
 }
 
-struct BufferCache::Readback {
-    VAddr window{};
-    DownloadCopies copies;
-    Vulkan::StagingBufferRef staging{};
-    VAddr arena_base{};
-    u64 write_seq{};
-    u64 tick{};
-    bool busy{};
-    int fast_slot{-1}; ///< ucport: copied on the readback queue (FastReadbackSlot)
-};
+// ucport: struct BufferCache::Readback is in buffer_cache_readback.h.
 
 void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size) {
     if (readback_offload) {
@@ -764,6 +767,18 @@ void PrintBufferStats() {
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
                                                         VAddr sync_addr, u64 sync_size) {
+    // ucport (UC_SHARED_BUFFERS): a binding inside a shared region is that region's imported
+    // guest memory: no upload, tracking or stream copy.
+    if (has_shared.load(std::memory_order_relaxed)) {
+        if (const auto shared = SharedBinding(device_addr, size, is_written)) {
+            if (!is_texel_buffer || is_written || !SharedRangeIsImage(device_addr, size)) {
+                return *shared;
+            }
+            // The range is an image's memory, which this binding reads from the image (below):
+            // guest memory does not hold it, so the region ends.
+            DropShared(device_addr, device_addr + size, true);
+        }
+    }
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
@@ -811,6 +826,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         if (ServePinned(device_addr, size, narrowed, sync_addr, sync_size, served)) {
             return served;
         }
+    }
+    // ucport (UC_SHARED_BUFFERS=2): large read-only ranges in memory that keeps faulting are
+    // candidates for sharing (the particle vertex ring).
+    if (shared_mode >= 2 && !is_written && !is_texel_buffer && size >= shared_vertex_min) {
+        NoteVertexBinding(device_addr, size);
     }
     // dw8port (StreamingVertexRanges, from the fire spot plan 2026-10-21): a large vertex range in
     // memory the guest keeps writing (a write fault within 3 frames: the particle pool after the
@@ -867,6 +887,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     if (is_written) {
         gpu_modified_ranges.Add(device_addr, size);
+        if (share_tracking) {
+            NoteGpuWrite(device_addr, size); // ucport: shared buffers / hot readbacks
+        }
         // dw8port: UC_READBACK_LOG=2 samples writable bindings too (tag w, the size in the rip
         // field): matched against the write faults of the guest's per-frame writes.
         static const bool sample_bindings = [] {
@@ -897,7 +920,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
-    if (IsRegionGpuModified(device_addr, size)) {
+    // ucport: shared memory may still be written by GPU work not yet run: copied on the GPU, in
+    // order.
+    if (IsRegionGpuModified(device_addr, size) ||
+        (has_shared.load(std::memory_order_relaxed) && OverlapsShared(device_addr, size))) {
         return ObtainBuffer(device_addr, size, false);
     }
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
@@ -933,6 +959,12 @@ bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
 }
 
 bool BufferCache::IsRegionGpuModified(VAddr addr, size_t size) {
+    // ucport (UC_SHARED_BUFFERS): a shared region the GPU writes counts as GPU modified for the
+    // callers' shortcuts (constant ring copies, CPU fills and copies, index reads): its memory
+    // may still be written by GPU work not yet run, so they go through ObtainBuffer instead.
+    if (has_shared_gpu.load(std::memory_order_relaxed) && OverlapsShared(addr, size, true)) {
+        return true;
+    }
     return memory_tracker->IsRegionGpuModified(addr, size);
 }
 
@@ -958,6 +990,10 @@ void BufferCache::SynchronizeDmaBuffers() {
         const u64 page = range.start >> (arena_page_bits - block_shift);
         const VAddr device_addr = range.start << block_shift;
         const u64 size = (range.end - range.start) << block_shift;
+        if (has_shared.load(std::memory_order_relaxed)) {
+            SynchronizeOutsideShared(address_space[page], device_addr, size); // ucport
+            continue;
+        }
         SynchronizeMemory(address_space[page], device_addr, size, false, false);
     }
 }

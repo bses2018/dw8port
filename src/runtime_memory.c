@@ -773,6 +773,32 @@ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t s
     read_unlock();
     return ok;
 }
+/* ucport: from dw8xl-pc-port f4dfa33 (runtime_memory_backing_pointer; SPDX GPL-2.0-or-later).
+ * The backing view's address of [address, address+size) when its storage is contiguous in the
+ * pool, else NULL. The GPU imports it for memory the CPU and the GPU both write (BufferCache
+ * shared regions). The view is never unmapped, so the pointer stays valid after a guest unmap
+ * (the bytes then belong to whatever maps those pool pages next). Unlike the reference, adjacent
+ * mappings are accepted when their pool offsets continue: a guest mprotect splits a mapping in
+ * two (carve) without moving its storage. */
+void *runtime_memory_backing_pointer(uintptr_t address, uint64_t size) {
+    void *p=NULL;
+    if (!size || address+size<address) return NULL;
+    read_lock();
+    size_t i=vma_index(address);
+    if (backing_base && i<vma_count && vmas[i].start<=address && vmas[i].kind!=KIND_RESERVED) {
+        const uint64_t phys=vmas[i].phys+(address-vmas[i].start);
+        uint64_t want=phys; uintptr_t at=address, end=address+size; int ok=1;
+        for (; at<end; ++i) {
+            if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED ||
+                vmas[i].phys+(at-vmas[i].start)!=want) { ok=0; break; }
+            uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
+            at+=n; want+=n;
+        }
+        if (ok) p=backing_base+phys;
+    }
+    read_unlock();
+    return p;
+}
 /* Reads through the backing view; 0 when part of the range has no backing. The renderer's own
  * uploads read guest memory this way: same bytes, but no page-protection faults, so precise
  * readbacks (read-protected GPU-written pages) are triggered only by the game's threads. */

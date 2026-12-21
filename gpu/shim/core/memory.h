@@ -19,6 +19,9 @@ public:
     u64 ClampRangeSize(VAddr virtual_addr, u64 size);
     void CopySparseMemory(VAddr source, u8* dest, u64 size);
     bool TryWriteBacking(void* address, const void* data, u64 size);
+    /// ucport: from dw8xl-pc-port f4dfa33. The second (untracked) view of guest memory over
+    /// [address, address+size) when its storage is contiguous; nullptr otherwise.
+    u8* BackingPointer(VAddr address, u64 size);
     /// CPU wrote guest memory outside page tracking (e.g. decoded video frames).
     void InvalidateMemory(VAddr address, u64 size);
     Vulkan::Rasterizer* GetRasterizer() const { return rasterizer; }

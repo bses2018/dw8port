@@ -8,8 +8,8 @@ CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "dw8_launcher.manifest"
 103 RCDATA "../../gpu/third_party/fonts/DejaVuSans.ttf"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,1,1,0
+PRODUCTVERSION 0,1,1,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -19,11 +19,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "dw8port"
             VALUE "FileDescription", "Dynasty Warriors 8 Launcher"
-            VALUE "FileVersion", "0.1.0"
+            VALUE "FileVersion", "0.1.1"
             VALUE "InternalName", "DW8Launcher"
             VALUE "OriginalFilename", "DW8Launcher.exe"
             VALUE "ProductName", "DYNASTY WARRIORS 8: Xtreme Legends Complete Edition (PC port)"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "0.1.1"
             VALUE "Comments", "Launcher of the native port of the PS4 version (CUSA00365). No game files included. Not affiliated with KOEI TECMO GAMES or Sony Interactive Entertainment."
         END
     END

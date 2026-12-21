@@ -704,6 +704,15 @@ std::vector<Row> DisplayTab() {
             vrr.badge = "RESTART";
         }
         rows.push_back(std::move(vrr));
+        Row vsync = Toggle("V-Sync", s.vsync,
+                           "Shows each frame at a display refresh, so the picture never tears. "
+                           "Turn it on unless your driver forces V-Sync or you use G-Sync / "
+                           "FreeSync without tearing. Set the frame rate to your refresh rate: a "
+                           "higher one slows the game down. Applied after a restart.");
+        if (s.vsync != s.startup_vsync) {
+            vsync.badge = "RESTART";
+        }
+        rows.push_back(std::move(vsync));
     }
     {
         // dw8port: variable frame pacing (tools/dw8_patches.py FPS_VAR; the presenter flips late

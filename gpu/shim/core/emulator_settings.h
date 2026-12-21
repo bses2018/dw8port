@@ -11,6 +11,7 @@ u32 UcDisplayRefreshHz(); // ucgpu.cpp: primary display refresh rate, 60 when un
 namespace UcSettings { // ucport_settings.cpp
 unsigned StartupVblankHz();
 unsigned LiveFrameLimit();
+const char* PresentMode();
 }
 
 enum GpuReadbacksMode : int { Disabled, Relaxed, Precise };
@@ -31,7 +32,8 @@ public:
     u32 GetInternalScreenHeight() { static const auto value = u32(Number("UC_INTERNAL_HEIGHT", 1080)); return value; }
     // ucport: Immediate by default: NVIDIA holds Mailbox to the refresh rate in fullscreen (a 120 FPS
     // cap with the menu's Unlocked); the frame limit paces, VRR displays stay tear-free below it.
-    std::string GetPresentMode() { const char* v = std::getenv("UC_PRESENT_MODE"); return v ? v : "Immediate"; }
+    // dw8port: Fifo instead with the V-Sync setting (or UC_PRESENT_MODE), UcSettings::PresentMode.
+    std::string GetPresentMode() { return UcSettings::PresentMode(); }
     int GetRcasAttenuation() { static const auto value = int(Number("UC_RCAS_ATTENUATION", 250)); return value; }
     // ucport: Relaxed by default: without readbacks FaceGen reads stale GPU-written vertices
     // (vertex explosions); in Hunter's Nightmare it costs no measurable frame rate.

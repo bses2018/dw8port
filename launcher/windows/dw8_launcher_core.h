@@ -137,6 +137,7 @@ struct LauncherSettings {
     std::string physics120 = "0";   // DW8_PHYSICS120: 0 | 1 | hz
     bool shader_prebuild = true;    // UC_SHADER_RECIPE (boot.sh: on when shaders/recipe.zip exists)
     bool frame_stats = true;        // UC_FRAME_STATS=1 (boot.sh sets it)
+    bool shared_buffers = true;     // off: UC_SHARED_BUFFERS=0 (the fire fix, on by default)
     bool close_on_play = false;
     int page = 0;
     void Load(const IniFile& ini);

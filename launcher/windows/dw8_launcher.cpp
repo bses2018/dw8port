@@ -1391,6 +1391,11 @@ void SettingsPage() {
                       "For G-Sync, FreeSync or other variable refresh: the game runs 3 FPS below the frame "
                       "rate above (117 at 120), so it stays in the variable-refresh range.",
                       false);
+            ToggleRow("vsync", "V-Sync",
+                      "Shows each frame at a display refresh, so the picture never tears. Turn it on "
+                      "unless your graphics driver already forces V-Sync. Keep the frame rate at your "
+                      "monitor's refresh rate: a higher one slows the game down.",
+                      false);
             ChoiceRow("frame_pacing", "Frame pacing",
                       "Locked: every frame waits for a refresh. Variable: a late frame is shown as soon as it "
                       "is ready and the game advances by the real time, for G-Sync / FreeSync displays. "
@@ -1515,6 +1520,11 @@ void SettingsPage() {
             if (Toggle("##prebuild", &g.ls.shader_prebuild)) SaveLauncher();
             RowLabel("Frame statistics in run.log", "Frame timing lines in the log, for performance reports.");
             if (Toggle("##stats", &g.ls.frame_stats)) SaveLauncher();
+            RowLabel("Shared GPU memory (fire performance fix)",
+                     "Lets the GPU read buffers the game rewrites every frame straight from memory "
+                     "(UC_SHARED_BUFFERS). About 40 -> 85 FPS in the Chang Shan fire. On is the "
+                     "default; turn it off if particles or effects look wrong.");
+            if (Toggle("##shared", &g.ls.shared_buffers)) SaveLauncher();
             RowLabel("Cloth physics at high frame rates (experimental)",
                      "Hair, capes and banners at frame rates above 60 (DW8_PHYSICS120). Off is the tested "
                      "default.");

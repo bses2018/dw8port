@@ -62,7 +62,8 @@ and AI can break above 60. If something does not happen when it should, go back 
 - **Resolution:** native 1080p, 1440p and 4K. The game's render targets are resized; the image
   is not a stretched 1080p one. 21:9, 32:9 and 16:10 are experimental.
 - **Frame rate:** the original 60, or 90, 120, 144, 165 or 240 FPS. Timers and game speed are
-  scaled to match. G-Sync/VRR mode is available.
+  scaled to match. G-Sync/VRR mode is available, and a V-Sync switch (off by default) for
+  monitors without one forced by the graphics driver.
 - **Anti-aliasing at native resolution:**
   - FXAA, TAA and AMD FSR 3.1 native AA (MIT, any GPU).
   - NVIDIA DLAA, optional. The launcher installs DLSS from NVIDIA; see [NVIDIA DLSS](#nvidia-dlss).
@@ -201,11 +202,12 @@ anti-aliasing off).
 - **Slowdown:** if the PC cannot hold the chosen frame rate, the game slows down, as it does on
   PS4. Pick a rate your PC holds.
 - **Fire attacks (Chang Shan, Lu Bu's story, the Yellow Turban stages):**
-  - **Frame rate:** once the fire starts, FPS drops to about 40-80 and stays low for the rest
-    of the stage, even away from the fire. The cause is how the game streams the fire's
-    particles to the GPU (CONTRIBUTING.md, item 4). Tried without success so far: a pinned
-    vertex pool, a write window, syncing only each draw's vertices, and skipping the large
-    fire shader. No fix yet.
+  - **Frame rate:** since 0.1.1 the GPU reads the buffers the game rewrites every frame
+    straight from shared memory, as on the PS4, instead of trapping every write. In the Chang
+    Shan fire this took about 40 FPS to about 80-90 at 4K on an RTX 4090. It is on by default;
+    if particles or effects look wrong, turn off "Shared GPU memory (fire performance fix)" in
+    the launcher (Settings > Launch options) and please report it. Needs a GPU with
+    `VK_EXT_external_memory_host` (NVIDIA and AMD have it); without it the game runs as before.
   - **Missing particles:** some fire particles are drawn by the PS4's stream-out hardware,
     which the port does not emulate yet, so they are not drawn.
   - **Large fire shader (Display > Large effect shaders):** one fire compute shader is so

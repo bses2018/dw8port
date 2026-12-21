@@ -10,8 +10,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -138,6 +142,21 @@ public:
 
     /// dw8port (PinnedVertexPool): guest memory was unmapped; pinned ranges in it are released.
     void UnpinMemory(VAddr addr, u64 size);
+
+    /// ucport (UC_SHARED_BUFFERS / UC_HOT_READBACK, buffer_cache_shared.cpp; from dw8xl-pc-port
+    /// f4dfa33): runs where the guest can see a fence and at the end of a submission, on the
+    /// GPU side (command thread with the draw pipe drained, or the draw recording thread):
+    /// shares the ranges requested since, and records the hot ranges' readbacks. No-op (one
+    /// bool) when neither feature is on.
+    void ProcessShareRequests() {
+        if (share_tracking) {
+            ProcessShareRequestsSlow();
+        }
+    }
+
+    /// ucport: the guest unmaps [device_addr, device_addr + size): shared regions there end
+    /// (after the GPU work that uses them). GPU side.
+    void UnmapShared(VAddr device_addr, u64 size);
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
@@ -331,6 +350,131 @@ private:
     u32 block_shift{};
     u32 blocks_per_arena_page{};
     u32 blocks_per_arena_page_shift{};
+
+    // ---- ucport: shared guest memory and hot buffer readbacks (buffer_cache_shared.cpp), from
+    // dw8xl-pc-port f4dfa33 (SANCTUARY_SHARED_BUFFERS / hot buffer readbacks), adapted to this
+    // tree's offloaded readbacks and two-stage draw pipe.
+    //
+    // UC_SHARED_BUFFERS=1: GPU-written buffer bindings the CPU keeps writing (the Chang Shan
+    // fire's particle buffers) become "shared regions": their blocks are guest memory imported
+    // for the GPU (VK_EXT_external_memory_host, through the untracked second view of guest
+    // memory), as the PS4's unified memory. Bindings inside a region use that buffer and the BDA
+    // page table points there; the pages stay unprotected (CPU modified), so CPU writes neither
+    // fault nor wait and nothing is uploaded or downloaded. Ordering is the game's own (its
+    // fences), as on the PS4. A binding over a region's edge makes the region grow over it, or
+    // ends it (back to the arena). UC_SHARED_BUFFERS=2 also shares large read-only vertex
+    // ranges whose memory keeps taking write faults (the 2.6 MB particle vertex ring).
+    struct SharedRegion {
+        VAddr end{};
+        std::unique_ptr<Buffer> buffer;
+        bool gpu_written{}; ///< a GPU-written binding used it (see IsRegionGpuModified)
+        u8* host{};         ///< the imported address (checked at fence points: CheckSharedBacking)
+    };
+    struct NotedWrite {
+        u64 size{};
+        u32 hits{}; ///< CPU writes (with UC_SHARED_READS=1: and reads) that hit it while GPU modified
+    };
+    struct ShareRequest {
+        VAddr address{};
+        u64 size{};
+        bool vertex{};
+    };
+    /// UC_HOT_READBACK=1 (the reference's fallback): a GPU-written binding the CPU keeps writing
+    /// that is not shared is "hot" for 5 s after each such write; whenever a shader wrote it
+    /// again, the next fence point records its readback (one flush for all of them) and a
+    /// helper thread publishes it: the CPU's write then finds the pages already read back, or
+    /// waits for that copy only.
+    struct HotRange {
+        u64 size{};
+        u64 until_ms{};
+        bool written{};
+    };
+    struct VertexCandidate {
+        VAddr begin{};
+        VAddr end{};
+        u64 last_hit_ms{};
+        u32 hits{};
+    };
+    struct RefusedRange {
+        VAddr begin{};
+        VAddr end{};
+        u64 until_ms{};
+    };
+    int shared_mode = 0;         ///< UC_SHARED_BUFFERS: 0 off, 1 GPU-written buffers, 2 + vertex rings
+    int shared_sync = 0;         ///< UC_SHARED_SYNC: 0 none, 1 flush, 2 finish at fence points
+    bool hot_readbacks = false;  ///< UC_HOT_READBACK=1
+    bool shared_reads = false;   ///< UC_SHARED_READS=1: CPU reads of GPU data count as hits too
+    bool share_tracking = false; ///< shared_mode != 0 || hot_readbacks
+    u32 share_hits = 3;          ///< UC_SHARED_HITS: CPU writes on a GPU-written binding before sharing
+    u64 shared_max_bytes = 32_MB;  ///< UC_SHARED_MAX_MB: a region grows up to this
+    u64 shared_vertex_min = 2_MB;  ///< UC_SHARED_VERTEX_KB: binding size of a vertex candidate
+    /// UC_FAULT_DOWNLOAD_KB (their SANCTUARY_FAULT_DOWNLOAD_KB): when set, guest write faults on
+    /// GPU-modified pages take the GPU thread's download with this window instead of the
+    /// offloaded 512 KiB one (one wide download instead of a readback per buffer). 0: unset.
+    u64 fault_download_bytes = 0;
+
+    std::mutex hot_mutex; ///< recent_gpu_writes, share_requests, hot_ranges
+    std::map<VAddr, NotedWrite> recent_gpu_writes; ///< GPU-written bindings (<= 4 MiB), by start
+    std::array<ShareRequest, 64> share_requests{};
+    u32 num_share_requests = 0;
+    std::atomic<bool> has_share_requests{false};
+    std::map<VAddr, HotRange> hot_ranges;
+    std::atomic<bool> has_hot_ranges{false};
+
+    std::mutex shared_mutex; ///< shared_regions, share_refused
+    std::map<VAddr, SharedRegion> shared_regions; ///< by start, block-aligned
+    std::vector<RefusedRange> share_refused;      ///< ranges not to share again for a while
+    std::atomic<bool> has_shared{false};
+    std::atomic<bool> has_shared_gpu{false}; ///< a region with gpu_written exists
+    std::atomic<VAddr> shared_lo{~VAddr{0}}; ///< bounds of all regions (fast rejection)
+    std::atomic<VAddr> shared_hi{0};
+    u64 shared_bytes = 0;
+    bool shared_bound = false; ///< a binding used a region since the last sync (UC_SHARED_SYNC)
+    boost::container::small_vector<VertexCandidate, 16> vertex_candidates;
+
+    struct ShareStats {
+        u64 bindings = 0, written = 0, requests_hot = 0, requests_vertex = 0, made = 0,
+            refused = 0, dropped = 0, readbacks = 0, readback_bytes = 0, syncs = 0;
+        u64 printed_ms = 0;
+        u64 last_bindings = 0, last_written = 0, last_readbacks = 0, last_readback_bytes = 0;
+        u64 last_write_hits = 0, last_read_hits = 0, last_requests = 0;
+        u32 refusal_prints = 0;
+    } share_stats;
+    /// Guest accesses that hit GPU data inside a noted GPU-written binding (any thread): writes
+    /// (what sharing is requested from) and reads (never shared from by default: the 5 s line
+    /// shows how many readbacks mode 1 leaves).
+    std::atomic<u64> share_write_hits{0};
+    std::atomic<u64> share_read_hits{0};
+
+    void InitSharedBuffers();
+    void ProcessShareRequestsSlow();
+    void NoteGpuWrite(VAddr address, u64 size);
+    /// A guest thread wrote or read `address` while its page held GPU data (any thread).
+    void NoteHotCpuAccess(VAddr address, bool is_write);
+    /// Ends the regions whose guest range no longer maps the imported storage (a fixed mapping
+    /// placed over a live one changes it without an unmap notification).
+    void CheckSharedBacking();
+    void NoteVertexBinding(VAddr device_addr, u64 size);
+    void QueueShareRequest(VAddr address, u64 size, bool vertex); ///< requires hot_mutex
+    std::optional<std::pair<const Buffer*, u64>> SharedBinding(VAddr device_addr, u64 size,
+                                                               bool is_written);
+    bool OverlapsShared(VAddr device_addr, u64 size, bool gpu_written_only = false);
+    /// A read-only texel binding there takes an image's contents (SynchronizeMemoryFromImage).
+    bool SharedRangeIsImage(VAddr device_addr, u32 size);
+    bool MakeShared(VAddr device_addr, u64 size, bool gpu_written);
+    void DropShared(VAddr start, VAddr end, bool refuse);
+    void UpdateSharedBounds(); ///< requires shared_mutex
+    void DownloadForShare(const Buffer* arena, VAddr start, u64 size);
+    void WriteBdaEntries(VAddr start, VAddr end, const Buffer* shared);
+    /// SynchronizeMemory of a resident range, leaving the shared regions out.
+    void SynchronizeOutsideShared(const Buffer* arena, VAddr device_addr, u64 size);
+    void RecordHotReadbacks();
+    void PrintShareStats();
+
+    std::mutex hot_jobs_mutex;
+    std::condition_variable_any hot_jobs_cv;
+    std::deque<std::unique_ptr<Readback>> hot_jobs;
+    std::jthread hot_thread; ///< last member: stops and joins first
 };
 
 } // namespace VideoCore

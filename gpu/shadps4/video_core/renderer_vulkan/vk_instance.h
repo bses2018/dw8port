@@ -478,6 +478,17 @@ public:
         return image_view_min_lod;
     }
 
+    /// ucport: from dw8xl-pc-port f4dfa33: whether host memory can be imported
+    /// (VK_EXT_external_memory_host; enabled only with UC_SHARED_BUFFERS).
+    bool IsExternalMemoryHostSupported() const {
+        return external_memory_host;
+    }
+
+    /// ucport: minImportedHostPointerAlignment: imported pointers and sizes are multiples of it.
+    u64 MinImportedHostPointerAlignment() const {
+        return min_imported_host_pointer_alignment;
+    }
+
     /// Returns whether the device can report memory usage.
     bool CanReportMemoryUsage() const {
         return supports_memory_budget;
@@ -577,6 +588,8 @@ private:
     bool compute_shader_derivatives{};
     bool mixed_float_dot_product{}; // ucport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
     bool supports_memory_budget{};
+    bool external_memory_host{};                 // ucport: shared guest memory
+    u64 min_imported_host_pointer_alignment{};   // ucport: 0 without the extension
     bool supports_block_texel_view{};
     u64 total_memory_budget{};
     std::vector<size_t> valid_heaps;

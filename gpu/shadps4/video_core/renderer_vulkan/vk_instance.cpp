@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -359,6 +360,22 @@ bool Instance::CreateDevice() {
     }
     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    // ucport: from dw8xl-pc-port f4dfa33. Guest memory the CPU and GPU both write every frame is
+    // imported for the GPU (BufferCache shared regions), as the PS4's unified memory. Enabled
+    // by default (mode 2); UC_SHARED_BUFFERS=0 creates the device exactly as
+    // before. The driver's import alignment is kept for the checks (the reference has none).
+    if (const char* shared = std::getenv("UC_SHARED_BUFFERS");
+        !shared || !shared[0] || shared[0] != '0') {
+        external_memory_host = add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        if (external_memory_host) {
+            const auto host_chain =
+                physical_device.getProperties2<vk::PhysicalDeviceProperties2,
+                                               vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>();
+            min_imported_host_pointer_alignment =
+                host_chain.get<vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>()
+                    .minImportedHostPointerAlignment;
+        }
+    }
     // ucport: FSR 4 v07 INT8 (vk_temporal_upscaler): quad derivatives in compute shaders.
     compute_shader_derivatives = add_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     // ucport: FSR 4.1.1 passes (dot2 of halves accumulated in float, as vkd3d-proton translates them).

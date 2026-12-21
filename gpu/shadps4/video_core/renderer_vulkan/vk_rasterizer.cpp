@@ -2039,6 +2039,7 @@ void Rasterizer::OnSubmit() {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
     }
+    buffer_cache.ProcessShareRequests(); // ucport: UC_SHARED_BUFFERS / UC_HOT_READBACK
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
     runtime.TickFrame();
@@ -4059,6 +4060,7 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size, bool assume_locks) {
 
 void Rasterizer::ProcessDownloadImages() {
     DrainDrawPipe();
+    buffer_cache.ProcessShareRequests(); // ucport: UC_SHARED_BUFFERS / UC_HOT_READBACK
     texture_cache.ProcessDownloadImages();
 }
 
@@ -4096,6 +4098,7 @@ void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
     const auto unmap = [this, addr, size] {
         DrainDrawPipe();
         buffer_cache.UnpinMemory(addr, size); // dw8port (PinnedVertexPool)
+        buffer_cache.UnmapShared(addr, size); // ucport (UC_SHARED_BUFFERS)
         buffer_cache.InvalidateMemory(addr, size, true);
         texture_cache.UnmapMemory(addr, size);
     };

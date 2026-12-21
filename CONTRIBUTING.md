@@ -57,10 +57,16 @@ Above 60 FPS, Diao Chan does not spawn, or spawns and does not lead the player o
 
 ### 4. Fire attack cost
 
-The particle writer `0xd839f0` fills a 2.6 MB vertex ring. The result is 25-35k write faults
+The particle writer `0xd839f0` fills a 2.6 MB vertex ring. The result was 25-35k write faults
 per second, plus about 1000 readbacks per second from `0xbbf040`.
 
-- **Tried without success:** a pinned pool and a write window.
+- **Fixed in 0.1.1 (shared guest memory, adapted from dw8xl-pc-port):** buffers the CPU keeps
+  writing are imported for the GPU with `VK_EXT_external_memory_host` through the untracked
+  view of guest memory (`buffer_cache_shared.cpp`, `UC_SHARED_BUFFERS`, default 2; 1 = only
+  GPU-written buffers, 0 = off). Mode 2 also shares the faulting read-only vertex ring. Chang
+  Shan fire, 4K, RTX 4090: about 25k write faults/s -> under 1k, 38-55 -> 79-89 FPS. The GPU is
+  still idle 30-45% there, so more is left.
+- **Tried without success before that:** a pinned pool and a write window.
 - **Also tried:** syncing only each draw's vertices, and skipping the large fire shader
   (`0x725a5bff798e6c30`, "Large effect shaders: Skip", set before the stage): no change, so
   that shader is not the cost.
