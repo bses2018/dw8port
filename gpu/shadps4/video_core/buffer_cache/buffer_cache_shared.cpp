@@ -111,6 +111,15 @@ void BufferCache::InitSharedBuffers() {
     if (const char* reads = std::getenv("UC_SHARED_READS"); reads && reads[0] == '1') {
         shared_reads = true;
     }
+    if (const char* hits = std::getenv("UC_SHARED_RANGE_HITS"); hits && hits[0] == '0') {
+        share_range_hits = false;
+    } else {
+        share_range_hits = true;
+        if (shared_mode != 0) {
+            std::printf("Shared buffers: guest writes count for every GPU-written binding in the "
+                        "written range (UC_SHARED_RANGE_HITS=0 turns it off)\n");
+        }
+    }
     share_tracking = shared_mode != 0 || hot_readbacks;
     if (shared_mode != 0) {
         std::printf("Shared buffers: on (UC_SHARED_BUFFERS=%d: GPU-written buffers the CPU "
@@ -173,16 +182,23 @@ void BufferCache::QueueShareRequest(VAddr address, u64 size, bool vertex) {
     has_share_requests.store(true, std::memory_order_relaxed);
 }
 
-void BufferCache::NoteHotCpuAccess(VAddr address, bool is_write) {
+void BufferCache::NoteHotCpuAccess(VAddr address, u64 size, bool is_write) {
     // Runs in a guest thread's fault handler: no allocation, no printing.
     std::scoped_lock lock{hot_mutex};
     bool counted = false;
     // Page granularity, as the tracking: the write often lands just before the binding.
     const VAddr page = address & ~VAddr{0xfff};
-    auto it = recent_gpu_writes.upper_bound(page + 0xfff);
+    // The pages of the whole written range (UC_SHARED_RANGE_HITS): a guest memcpy seen by the
+    // copy hook covers many bindings; with only its first page looked at, a ring the guest
+    // fills with large copies could take up to a minute of readbacks to be shared.
+    const VAddr last_page = share_range_hits && is_write && size > 1
+                                ? (address + std::min<u64>(size, MaxNotedWrite) - 1) & ~VAddr{0xfff}
+                                : page;
+    u32 visited = 0;
+    auto it = recent_gpu_writes.upper_bound(last_page + 0xfff);
     while (it != recent_gpu_writes.begin()) {
         --it;
-        if (it->first + MaxNotedWrite <= page) {
+        if (it->first + MaxNotedWrite <= page || (share_range_hits && ++visited > 4096)) {
             break;
         }
         if (page >= it->first + it->second.size) {

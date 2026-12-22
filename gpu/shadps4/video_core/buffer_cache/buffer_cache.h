@@ -450,7 +450,11 @@ private:
     void ProcessShareRequestsSlow();
     void NoteGpuWrite(VAddr address, u64 size);
     /// A guest thread wrote or read `address` while its page held GPU data (any thread).
-    void NoteHotCpuAccess(VAddr address, bool is_write);
+    void NoteHotCpuAccess(VAddr address, u64 size, bool is_write);
+    /// A guest write that hit GPU data counts for every GPU-written binding in the written
+    /// range, not only for those on its first page (the guest copy hook reports whole memcpy
+    /// ranges). On by default; UC_SHARED_RANGE_HITS=0 turns it off.
+    bool share_range_hits = true;
     /// Ends the regions whose guest range no longer maps the imported storage (a fixed mapping
     /// placed over a live one changes it without an unmap notification).
     void CheckSharedBacking();

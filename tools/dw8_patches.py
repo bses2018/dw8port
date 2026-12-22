@@ -10,6 +10,21 @@ Usage: python dw8_patches.py <converted out dir> <patches.bin> [render=WxH] [dis
   physics120   with fps>60: cloth updates fed a fixed 1/60 get the logic frame's dt (see physics120_patches)
   physics120probe  physics120 + counters on the cloth solver (read with tools/dw8_live.py read)
   physics120hz[=N]  cloth substep rate raised to N Hz (default: the fps), see physics120hz_patches
+  fpsx=a,b,..  frame-rate test switches (also env DW8_FPSX), all OFF by default; see FPSX. New 2026-12-21:
+               ai60 (the AI tick only on step frames), offscreen60 (the off-screen unit simulation
+               only on step frames), logic60 (both), noaiclock (battle counter every frame again),
+               probe (AI tick counters for DW8_FPS_PROBE)
+               sched60 = schedai,schedoff,schedcd (only the counter-scheduled decisions and tick
+               countdowns skip step-0 frames; ai60 / logic60 broke the game in the 2026-12-21 test,
+               see the notes above SCHED_CAVE)
+               2026-12-22 (notes above EV_CAVE):
+               sched60e = schedai,schedoff,schedev,evstep (the 60 Hz AI schedulers with event scenes
+               left as in the default build); schedev (the sched / gate caves pass through while an
+               event scene is set up, loading, playing or ending; not the schedoff ones); evstep (an event's actor table reads
+               the real vsync, not the 0/1 step, when the scene starts); schedxMASK (hex: leave the
+               schedai sites of that mask out, for bisecting; bits in the notes above EV_CAVE)
+               DEFAULT since 2026-12-22: with fps above 60, sched60e is on unless a scheduler / AI
+               test token is given; nosched60e leaves it out (see fps_default_tokens)
   hud=centred|stretched  with scene=WxH of another aspect than 16:9: Hor+ projection and the HUD
                layout centred in a 16:9 area or stretched (tools/dw8_ultrawide.py)
 Every patch checks the original bytes in the converted image (boot.bin) first and refuses to
@@ -254,6 +269,9 @@ FPS_PER_SECOND = [0xA181E9, 0xA18239]
 # Luoyang bisection switches (scratchpad/agents/luoyang_trigger.md), all OFF by default:
 # DW8_FPSX=raw,nostep,nofloat,floats=LO-HI,gate  or  the argument fpsx=a,b,... of this script.
 FPSX = {t for t in os.environ.get('DW8_FPSX', '').split(',') if t}
+FPSX_ALIASES = {'logic60': ('ai60', 'offscreen60'),     # fps_audit 2026-12-21
+                'sched60': ('schedai', 'schedoff', 'schedcd'),
+                'sched60e': ('schedai', 'schedoff', 'schedev', 'evstep')}   # cutscene_ai 2026-12-22
 FPSX_SPAWN_CAVE = 0x1122C80         # spawn caves (2 x 0x20), after the gate caves (0x1122C00..C80)
 FPSX_GATE_CAVE = 0x1122C00          # free (zero) cave after the float stubs / FPS_VAR code; 0x80 bytes
 FPSX_GATE_G1 = 0x4952A0             # 9 bytes: lea rax, [rip+vsync]; mov eax, [rax]  (group scheduler)
@@ -264,7 +282,7 @@ FPSX_GATE_G2_ORIG = bytes.fromhex('488955d04d8db7c05b0200')
 
 
 def fpsx_has(*names):
-    return any(n in FPSX for n in names)
+    return any(n in FPSX or any(n in FPSX_ALIASES[t] for t in FPSX if t in FPSX_ALIASES) for n in names)
 
 
 def fpsx_float_enabled(index):
@@ -410,13 +428,14 @@ def fpsx_gate_patches(image, out):
     if bytes(image[at:at + 9]) != FPSX_GATE_G1_ORIG:
         sys.exit(f'gate G1 at {at:#x}: unexpected {bytes(image[at:at + 9]).hex(" ")}')
     c = bytearray()
-    c += b'\x8b\x05' + rel32(cave + len(c), 6, VSYNC)                          # mov eax, [vsync]       (6)
+    c += b'\x8b\x05' + rel32(cave + len(c), 6, sched_step())                   # mov eax, [vsync]       (6)
     c += b'\x85\xc0'                                                           # test eax, eax          (2)
     c += b'\x0f\x84' + rel32(cave + len(c), 6, FPSX_GATE_G1_SKIP)              # jz 0x4953ca            (6)
     c += b'\xe9' + rel32(cave + len(c), 5, at + 9)                             # jmp 0x4952a9           (5)
     assert len(c) == 19 and len(c) <= 0x20
-    patches.append(("gate G1 cave", cave, bytes(c)))
-    patches.append(("gate G1 jump", at, b'\xe9' + rel32(at, 5, cave) + b'\xcc' * 4))   # 5 + 4 = 9 bytes
+    if not sched_left_out(12):
+        patches.append(("gate G1 cave", cave, bytes(c)))
+        patches.append(("gate G1 jump", at, b'\xe9' + rel32(at, 5, cave) + b'\xcc' * 4))   # 5 + 4 = 9 bytes
     # G2: after the three schedule locals are stored ([rbp-0x38] = c%30, [rbp-0x34] = c%6, rdx = c%60 for
     # [rbp-0x30]), on a step of 0 make all three 0x100 (an index i%60 / i%6 / i%30 is never equal): no
     # unit is picked on the second frame of a tick.  eax is dead here (imul eax,eax,0x3c; sub edx,eax).
@@ -425,7 +444,7 @@ def fpsx_gate_patches(image, out):
         sys.exit(f'gate G2 at {at:#x}: unexpected {bytes(image[at:at + 11]).hex(" ")}')
     c2 = cave + 0x20
     c = bytearray()
-    c += b'\x8b\x05' + rel32(c2 + len(c), 6, VSYNC)                            # mov eax, [vsync]       (6)
+    c += b'\x8b\x05' + rel32(c2 + len(c), 6, sched_step())                     # mov eax, [vsync]       (6)
     c += b'\x85\xc0'                                                           # test eax, eax          (2)
     c += b'\x75\x13'                                                           # jnz L (+19)            (2)
     c += b'\xc7\x45\xc8\x00\x01\x00\x00'                                       # mov dword [rbp-0x38], 0x100 (7)
@@ -435,15 +454,277 @@ def fpsx_gate_patches(image, out):
     c += b'\x4d\x8d\xb7\xc0\x5b\x02\x00'                                       # lea r14, [r15+0x25bc0] (7)
     c += b'\xe9' + rel32(c2 + len(c), 5, at + 11)                              # jmp 0x49447a           (5)
     assert len(c) == 45 and len(c) <= 0x30
-    patches.append(("gate G2 cave", c2, bytes(c)))
-    patches.append(("gate G2 jump", at, b'\xe9' + rel32(at, 5, c2) + b'\xcc' * 6))     # 5 + 6 = 11 bytes
+    if not sched_left_out(13):
+        patches.append(("gate G2 cave", c2, bytes(c)))
+        patches.append(("gate G2 jump", at, b'\xe9' + rel32(at, 5, c2) + b'\xcc' * 6))     # 5 + 6 = 11 bytes
     return patches
+
+
+# ---- frame-rate audit 2026-12-21: test switches, off unless named (sched60e: see fps_default_tokens)
+# ai60:  the battle AI layer runs once per 60 Hz tick, as on the PS4, instead of once per rendered
+#        frame: its two entry points return at once on a frame whose step is 0.
+#          0x494130  AI "pre": unit loop 0x4943c0 (think round-robins i%60 / i%6 / i%30), 0x4948c0, and
+#                    0x494da0 (spreaders + every AI object's action handler, 0x4ad210 / 0x4ad5a0)
+#          0x4951f0  AI "post": squad loops, the per-unit loops 0x434330 / 0x48a2b0 / 0x486f60, the slot
+#                    round-robin and the battle counter (battle+0x60f98) increment
+#        Everything in there is scheduled by the battle counter or the step, so a step-0 frame only
+#        repeated the previous frame's schedule (each counter value was seen on two frames).
+#        A superset of `gate` (which only skips the two think schedulers).
+# noaiclock: leaves FPS_BATTLE_FRAME out (the battle counter advances every frame again, ~fps per
+#        second): the A/B test for the "AI regression".
+# probe: counts the calls of both entry points on step frames and on step-0 frames in AI_DATA
+#        (the port prints them once a second with DW8_FPS_PROBE=1, gpu/shim/ucport_fps_probe.cpp).
+# offscreen60: the per-unit simulation of the 600 unit records (0x54c480: 0x56a270 "is it this unit's
+#        turn" + 0x56a410 off-screen movement / battles, scheduled by counter % 60 and not scaled by
+#        the step or dt anywhere below them) only on step frames; at 120 FPS it ran twice per tick
+#        (zmod's "off-screen battle / movement tick rate" on PC).
+# logic60 = ai60 + offscreen60.
+#        IN-GAME RESULT 2026-12-21: ai60 (alone or in logic60) BREAKS the game: units flicker and barely
+#        move, in-engine cutscenes run behind their audio. Both entry points also drive per-frame
+#        actor work, so whole-entry gating is wrong; kept only as a reference. Use sched60.
+# sched60: the narrow version. Only the decisions the game makes once per value of the battle counter
+#        (`counter % N == phase` schedulers and round-robins) are skipped on a step-0 frame, where the
+#        counter still has the value of the frame before; every per-frame update keeps running:
+#          gate G1 / G2    squad schedulers of 0x4951f0; think schedule of 0x4943c0 (i%60, i%6, i%30)
+#          0x495488        slot round-robin of 0x4951f0 (-> 0x49cbf0)
+#          0x4967a8/966    per-object every-60 / every-30 work of 0x496720
+#          0x43085c/897    0x430430: flag time-out (counter % 72) and the seconds countdown [x+0xab]
+#          0x54c560        off-screen unit turn 0x56a270 (all its work is behind the turn test)
+#          0x56a6a6        off-screen movement turn inside 0x56a410 (the per-frame sync around it stays)
+#          0x56acbe        off-screen battle turn inside 0x56abc0
+#          0x48a3cf/422    0x48a2b0 (600 units): turn flag, seconds countdown [x+0xa5]
+#        and the three think-interval countdowns that are decremented once per call (not by the step):
+#          0x48a459        0x48a2b0: [x+0x94]        0x43451f / 0x434532   0x434330 (255): [x+0xb0], [x+0x9c]
+#        Each cave: [the displaced compare; jne skip;] cmp dword [step], 0; je skip; displaced code; jmp back,
+#        where `skip` is the game's own "not this turn" / "still counting" target.
+#        sched60 = schedai (the AI-layer schedulers) + schedoff (the three off-screen sites) + schedcd
+#        (the three countdowns), for bisecting. Not with noaiclock (phases would be missed).
+AI_CAVE = 0x1122900                 # two 0x40-byte caves; free between FPS_VAR (< 0x1122900) and the gate caves (0x1122C00)
+SCHED_CAVE = 0x1122A40              # sched60: 12 x 0x20 bytes (free 0x1122a20..0x1122c00)
+# (group, site, displaced bytes, skip target, bytes of the displaced compare before its jne (or None: the
+#  site is before the compare, the displaced code runs after the step test), displaced code after the test)
+SCHED_SITES = [
+    ('schedai', 0x495488, '8b88980f0600', 0x495520, None, '8b88980f0600'),          # mov ecx, [rax+0x60f98]
+    ('schedoff', 0x56A6A6, '418bb7980f0600', 0x56A681, None, '418bb7980f0600'),     # mov esi, [r15+0x60f98]
+    ('schedoff', 0x56ACBE, '418b85980f0600', 0x56AEF2, None, '418b85980f0600'),     # mov eax, [r13+0x60f98]
+    ('schedai', 0x4967A8, '0f85a0010000', 0x49694E, '', ''),                        # jne 0x49694e
+    ('schedai', 0x496966, '0f853c010000', 0x496AA8, '', ''),                        # jne 0x496aa8
+    ('schedai', 0x43085C, '39d1750c25ffdfffff', 0x43086C, '39d1', '25ffdfffff'),    # cmp ecx, edx; jne; and eax, ~0x2000
+    ('schedai', 0x430897, '39d17509fec8', 0x4308A4, '39d1', 'fec8'),                # cmp ecx, edx; jne; dec al
+    ('schedai', 0x48A3CF, '80889000000004', 0x48A3D6, None, '80889000000004'),      # or byte [rax+0x90], 4
+    ('schedai', 0x48A422, '8a88a5000000', 0x48A63D, None, '8a88a5000000'),          # mov cl, [rax+0xa5]
+    ('schedcd', 0x48A459, 'ffc9898894000000', 0x48A63D, None, 'ffc9898894000000'),  # dec ecx; mov [rax+0x94], ecx (jne follows)
+    ('schedcd', 0x43451F, 'ffc9668988b0000000', 0x434528, None, 'ffc9668988b0000000'),  # dec ecx; mov [rax+0xb0], cx
+    ('schedcd', 0x434532, 'ffc989889c000000', 0x434686, None, 'ffc989889c000000'),  # dec ecx; mov [rax+0x9c], ecx (jne follows)
+]
+OFF_CAVE = 0x1122980                # two 0x20-byte caves (offscreen60), below AI_DATA
+OFF_SITES = [(0x54C560, 0x56A270, 'e80bdd0100'), (0x54C56D, 0x56A410, 'e89ede0100')]
+AI_DATA = 0x1122A00                 # 4 x u32: pre on step frames, pre on step-0 frames, post on step, post on step-0
+AI_END = 0x1122A20
+AI_ENTRIES = [0x494130, 0x4951F0]
+AI_ENTRY_ORIG = bytes.fromhex('554889e54157')      # push rbp; mov rbp, rsp; push r15
+
+
+# ---- event scenes 2026-12-22: sched60e is the default above 60 FPS (see fps_default_tokens) -----
+# What the game does itself: the battle flags (qword at EV_FLAGS, the object 0x546890 returns) carry
+# "AI suspended" bits. 0x494130 skips the unit think loop 0x4943c0 (gate G2, 0x430430, 0x496720) while
+# any of 0x441802000 is set, 0x4951f0 skips the squad loops (gate G1), 0x434330 x255 and 0x48a2b0 x600
+# while 0x1800000 is set. The event code sets them: 0x400000000 at stage set-up when the stage has an
+# opening scene (0x72f237) and in the briefing (0x7400a6), 0x1000000 in the briefing (0x74084c),
+# 0x800000 when a scene's data is loaded (0x7302f0, scene state 2 -> 3); the scene's end clears them
+# (0x72ff5c / 0x72ff6e). The scene manager is [EV_MANAGER]; its state is at +0x22468 (0 idle, 2
+# loading + fade, 3 loaded, 4 start, 5 / 6 playing, 7 end, 8-11 and 13 clean-up, 12 none for this
+# stage, -1 not set up); scene time +0x22470 advances by the float dt +0x22474 (float sites 0x72FB8C,
+# 0x7310AF, 0x73110C), so a scene's own clock never depended on the gated sites.
+# schedev: the caves of schedai / schedcd / gate read EV_STEP instead of the step (the schedoff caves
+#        keep the step: off-screen turns alone were in sync in game, and 60 Hz is right for them). The
+#        frame hook writes it: the step, but 1 on a step-0 frame while a scene is active (one of the
+#        three flags above, or scene state 2-11 / 13 with the battle running). So from the stage's
+#        set-up until its opening scene is over, and during every later scene, no AI-layer cave
+#        skips anything: the AI layer runs exactly as in the default build there.
+# evstep: 0x728fd0 (scene start, state 4) decides for each entry of the scene's actor table whether
+#        the actor is bound to a battle unit, with `float(vsync) > float(limit)` (0x729316 / 0x729372;
+#        vsync is 1 or 2 on the PS4, never 0). The patched global is the 0/1 step, so a scene that
+#        starts on a step-0 frame binds actors a PS4 never binds (limit 0), about every second start,
+#        whatever the fpsx tokens are. evstep makes that read the real vsync (as FPS_REAL_SITES).
+# schedxMASK: hex mask of schedai sites to leave out, for bisecting: bit k = SCHED_SITES[k] (k = 0,
+#        3..8 are the schedai ones), 0x1000 = gate G1, 0x2000 = gate G2.
+EV_CAVE = 0x1122780                 # free 0x1122730..0x1122800 (after the float stubs): the hook's tail with schedev
+EV_STEP = 0x11227FC                 # u32, in the page FPS_DATA makes writable (the loader protects whole pages)
+EV_FLAGS = 0x1195B48                # the battle flags (static storage behind [0x11915b0])
+EV_FLAGS_MASK = 0x401800000         # 0x800000 | 0x1000000 | 0x400000000
+EV_MANAGER = 0x1342E40              # -> scene manager, state at +0x22468
+EV_ACTOR_STEP = 0x729316            # lea rax, [rip + vsync] in 0x728fd0
+
+
+def sched_step():
+    """The address the sched / gate caves test: the step, or its event-aware copy with schedev."""
+    return EV_STEP if fpsx_has('schedev') else VSYNC
+
+
+def sched_left_out(bit):
+    for tok in FPSX:
+        m = re.fullmatch(r'schedx([0-9a-fA-F]+)', tok)
+        if m and int(m.group(1), 16) >> bit & 1:
+            return True
+    return False
+
+
+def fpsx_event_step_code(back_to, prologue):
+    """schedev: the tail of the frame hook (after `inc [frames]`, both pacing modes come through it).
+    rax, rcx and the flags are free there (see fps_patches); rdi is kept."""
+    c = bytearray()
+    short = []
+    def rip(b_, target, disp_at):
+        b_ = bytearray(b_)
+        b_[disp_at:disp_at + 4] = rel32(EV_CAVE + len(c), len(b_), target)
+        c.extend(b_)
+    def jshort(op, label):
+        c.extend(op + b'\0')
+        short.append((len(c), label))
+    labels = {}
+    rip(b'\x8b\x05\0\0\0\0', VSYNC, 2)                               # mov eax, [step]
+    c.extend(b'\x85\xc0')                                            # test eax, eax
+    jshort(b'\x75', 'store')                                         # jnz store
+    c.extend(b'\x48\xb9' + struct.pack('<Q', EV_FLAGS_MASK))          # movabs rcx, mask
+    rip(b'\x48\x85\x0d\0\0\0\0', EV_FLAGS, 3)                        # test [flags], rcx
+    jshort(b'\x75', 'one')                                           # jnz one (AI suspended for a scene)
+    rip(b'\xf6\x05\0\0\0\0\x0a', EV_FLAGS + 1, 2)                    # test byte [flags+1], 0xa (the game's
+    jshort(b'\x74', 'store')                                         # jz store   own test at 0x743c79)
+    rip(b'\x48\x8b\x0d\0\0\0\0', EV_MANAGER, 3)                      # mov rcx, [scene manager]
+    c.extend(b'\x48\x85\xc9')                                        # test rcx, rcx
+    jshort(b'\x74', 'store')                                         # jz store
+    c.extend(b'\x8b\x89' + struct.pack('<I', 0x22468))                # mov ecx, [rcx+0x22468] (state)
+    c.extend(b'\x83\xf9\x0d')                                        # cmp ecx, 13
+    jshort(b'\x74', 'one')                                           # je one
+    c.extend(b'\x83\xe9\x02')                                        # sub ecx, 2
+    c.extend(b'\x83\xf9\x09')                                        # cmp ecx, 9
+    jshort(b'\x77', 'store')                                         # ja store (state 0, 1, 12, -1)
+    labels['one'] = len(c)
+    c.extend(b'\xff\xc0')                                            # one: inc eax (0 -> 1)
+    labels['store'] = len(c)
+    rip(b'\x89\x05\0\0\0\0', EV_STEP, 2)                             # store: mov [event step], eax
+    c.extend(prologue)                                                # the displaced prologue
+    rip(b'\xe9\0\0\0\0', back_to, 1)                                  # jmp back
+    for end, label in short:
+        rel = labels[label] - end
+        assert 0 <= rel < 128
+        c[end - 1] = rel
+    assert EV_CAVE + len(c) <= EV_STEP and EV_STEP + 4 <= FPS_AREA[1]
+    assert EV_STEP >> 12 == FPS_DATA >> 12                            # writable with the fps data
+    return bytes(c)
+
+
+def fpsx_offscreen_patches(image, out, count=2):
+    """`offscreen60`: both calls go through a cave that returns 0 on a step-0 frame (al = 0 is "not this
+    unit's turn" for the first; the second's result is unused)."""
+    if any(image[OFF_CAVE:OFF_CAVE + 0x40]):
+        sys.exit(f'offscreen cave at {OFF_CAVE:#x} is not empty')
+    for desc, off, data in out:
+        if isinstance(data, (bytes, bytearray)) and off < OFF_CAVE + 0x40 and OFF_CAVE < off + len(data):
+            sys.exit(f'offscreen cave overlaps "{desc}"')
+    patches = []
+    for k, (at, target, orig) in enumerate(OFF_SITES[:count]):   # sched60: the first only
+        if bytes(image[at:at + 5]) != bytes.fromhex(orig) or at + 5 + struct.unpack_from('<i', image, at + 1)[0] != target:
+            sys.exit(f'offscreen60 at {at:#x}: unexpected {bytes(image[at:at + 5]).hex(" ")}')
+        c = OFF_CAVE + 0x20 * k
+        code = bytearray()
+        code += b'\x8b\x05' + rel32(c, 6, VSYNC)                               # mov eax, [vsync] (the step)
+        code += b'\x85\xc0'                                                    # test eax, eax
+        code += b'\x74\x05'                                                    # jz zero
+        code += b'\xe9' + rel32(c + 10, 5, target)                             # jmp target (it returns to the caller)
+        code += b'\x31\xc0\xc3'                                                # zero: xor eax, eax; ret
+        assert len(code) == 18
+        patches.append((f"offscreen60 cave {k}", c, bytes(code)))
+        patches.append((f"offscreen60 call {at:#x}", at, b'\xe8' + rel32(at, 5, c)))
+    return patches
+
+
+def fpsx_sched_patches(image, out):
+    """`sched60` (schedai / schedoff / schedcd): see the notes above SCHED_CAVE. No register is used. The
+    flags the code after a site needs are those of the displaced instructions, run last in the cave (the
+    jne after a countdown reads its dec)."""
+    if fpsx_has('noaiclock'):
+        sys.exit('sched60 needs the 60 Hz battle counter: not with noaiclock')
+    end = SCHED_CAVE + 0x20 * len(SCHED_SITES)
+    if any(image[SCHED_CAVE:end]):
+        sys.exit(f'sched cave at {SCHED_CAVE:#x} is not empty')
+    for desc, off, data in out:
+        if isinstance(data, (bytes, bytearray)) and off < end and SCHED_CAVE < off + len(data):
+            sys.exit(f'sched cave overlaps "{desc}"')
+    patches = []
+    for k, (group, at, orig, skip, pre, post) in enumerate(SCHED_SITES):
+        if not fpsx_has(group) or sched_left_out(k):
+            continue
+        orig = bytes.fromhex(orig)
+        if bytes(image[at:at + len(orig)]) != orig:
+            sys.exit(f'sched60 at {at:#x}: unexpected {bytes(image[at:at + len(orig)]).hex(" ")}')
+        c = SCHED_CAVE + 0x20 * k
+        code = bytearray()
+        if pre is not None:
+            code += bytes.fromhex(pre)                                         # the displaced compare, if any
+            code += b'\x0f\x85' + rel32(c + len(code), 6, skip)                # jne skip (the game's own test)
+        step = VSYNC if group == 'schedoff' else sched_step()             # off-screen turns: always 60 Hz
+        code += b'\x83\x3d' + rel32(c + len(code), 7, step) + b'\x00'           # cmp dword [step], 0
+        code += b'\x0f\x84' + rel32(c + len(code), 6, skip)                    # je skip
+        code += bytes.fromhex(post)                                            # displaced code
+        code += b'\xe9' + rel32(c + len(code), 5, at + len(orig))              # jmp back
+        assert len(code) <= 0x20
+        patches.append((f"sched60 cave {at:#x}", c, bytes(code)))
+        patches.append((f"sched60 site {at:#x}", at, b'\xe9' + rel32(at, 5, c) + b'\xcc' * (len(orig) - 5)))
+    return patches
+
+
+def fpsx_ai_patches(image, out):
+    """`ai60` / `probe`: see AI_CAVE. eax is free at both entries (not an argument, caller-saved)."""
+    gate, probe = fpsx_has('ai60'), fpsx_has('probe')
+    if any(image[AI_CAVE:AI_END]):
+        sys.exit(f'ai cave at {AI_CAVE:#x} is not empty')
+    for desc, off, data in out:
+        if isinstance(data, (bytes, bytearray)) and off < AI_END and AI_CAVE < off + len(data):
+            sys.exit(f'ai cave overlaps "{desc}"')
+    patches = []
+    if probe:
+        patches.append(("ai probe data", AI_DATA, bytes(16)))
+        patches.append(("ai probe data writable", AI_DATA, WRITABLE(16)))
+    for k, at in enumerate(AI_ENTRIES):
+        if bytes(image[at:at + 6]) != AI_ENTRY_ORIG:
+            sys.exit(f'ai entry {at:#x}: unexpected {bytes(image[at:at + 6]).hex(" ")}')
+        c = AI_CAVE + 0x40 * k
+        code = bytearray()
+        code += b'\x8b\x05' + rel32(c + len(code), 6, VSYNC)                    # mov eax, [vsync] (the step)
+        code += b'\x85\xc0'                                                    # test eax, eax
+        zero = (b'\xff\x05' + rel32(c + 10, 6, AI_DATA + 8 * k + 4) if probe else b'') + (b'\xc3' if gate else b'')
+        if probe and not gate:
+            zero += b'\xeb\x06'                                                # jmp over the step counter
+        code += b'\x75' + bytes([len(zero)])                                   # jnz run
+        code += zero                                                           # step 0: [count], [ret]
+        if probe:
+            code += b'\xff\x05' + rel32(c + len(code), 6, AI_DATA + 8 * k)     # run: inc dword [calls on step frames]
+        code += AI_ENTRY_ORIG                                                  # the displaced prologue
+        code += b'\xe9' + rel32(c + len(code), 5, at + 6)                      # jmp entry + 6
+        assert len(code) <= 0x40
+        patches.append((f"ai tick cave {at:#x}", c, bytes(code)))
+        patches.append((f"ai tick entry {at:#x}", at, b'\xe9' + rel32(at, 5, c) + b'\xcc'))
+    return patches
+
+
+# sched60e is the default above 60 FPS (2026-12-22, tested in game: Luoyang opening scene in sync,
+# Diao Chan arrives and leads). Any explicit scheduler / AI test token replaces it (bisecting), and
+# nosched60e leaves it out. At 60 FPS and below the step is never 0, so nothing changes there.
+FPS_DEFAULT_OFF = ('nosched60e', 'noaiclock', 'raw', 'nostep', 'ai60', 'logic60', 'offscreen60', 'gate')
+
+
+def fps_default_tokens(fps):
+    if fps > 60 and not any(t in FPS_DEFAULT_OFF or t.startswith('sched') or t == 'evstep' for t in FPSX):
+        FPSX.add('sched60e')
 
 
 def fps_patches(image, fps):
     """The frame rate patches (see FPS_AREA), any rate from 30 to 360."""
     if not 30 <= fps <= 360:
         sys.exit(f'fps={fps}: use 30 to 360')
+    fps_default_tokens(fps)
     if any(image[FPS_AREA[0]:FPS_AREA[1]]):
         sys.exit('fps code cave is not empty')
     out = []
@@ -510,8 +791,11 @@ def fps_patches(image, fps):
     prologue = image[FPS_FRAME:FPS_FRAME + 6]
     if prologue != b'\x55\x48\x89\xe5\x41\x57':                     # push rbp; mov rbp, rsp; push r15
         sys.exit(f'frame function at {FPS_FRAME:#x}: unexpected {prologue.hex(" ")}')
-    emit(prologue)
-    emit(b'\xe9\0\0\0\0', (FPS_FRAME + 6, 1))                       # jmp back
+    if fpsx_has('schedev'):                                         # cutscene_ai: the tail moves to EV_CAVE
+        emit(b'\xe9\0\0\0\0', (EV_CAVE, 1))                           # jmp EV_CAVE (event step, prologue, jmp back)
+    else:
+        emit(prologue)
+        emit(b'\xe9\0\0\0\0', (FPS_FRAME + 6, 1))                   # jmp back
     for end, label in fixes:
         if code[end - 2] in (0x74, 0x72, 0x77, 0xeb) and len(code) >= end:
             code[end - 1] = (labels[label] - end) & 0xff
@@ -540,8 +824,12 @@ def fps_patches(image, fps):
         out.append((f"fps float site {at:#x} jump", at, b'\xe9' + rel32(at, 5, stub)))
         stub += 16
     assert stub <= FPS_AREA[1]
+    if fpsx_has('schedev'):
+        assert stub <= EV_CAVE
+        out.append(("event step (schedev)", EV_CAVE, fpsx_event_step_code(FPS_FRAME + 6, bytes(prologue))))
+        out.append(("event step value", EV_STEP, struct.pack('<I', 1)))
     # real vsync readers
-    for at in FPS_REAL_SITES:
+    for at in FPS_REAL_SITES + ([EV_ACTOR_STEP] if fpsx_has('evstep') else []):
         lea = image[at:at + 7]
         if lea[1] != 0x8D or (lea[2] & 0xC7) != 0x05 or \
                 at + 7 + struct.unpack_from('<i', lea, 3)[0] != VSYNC:
@@ -554,17 +842,24 @@ def fps_patches(image, fps):
     if image[at:at + 14] != FPS_BATTLE_FRAME_ORIG:
         sys.exit('battle frame counter: unexpected')
     skip = 0x495613 - (at + 10)
-    out.append(("battle frame counter skips step 0", at,
-                b'\x8b\x05' + rel32(at, 6, VSYNC) + b'\x85\xc0\x74' + bytes([skip]) +
-                b'\x31\xf6\xff\xc6'))
+    if not fpsx_has('noaiclock'):
+        out.append(("battle frame counter skips step 0", at,
+                    b'\x8b\x05' + rel32(at, 6, VSYNC) + b'\x85\xc0\x74' + bytes([skip]) +
+                    b'\x31\xf6\xff\xc6'))
     for at in FPS_PER_SECOND:
         if image[at:at + 5] != b'\xb8\x3c\0\0\0':
             sys.exit(f'frames per second at {at:#x}: unexpected')
         out.append(("frames per second", at + 1, struct.pack('<I', fps)))
-    if fpsx_has('gate'):
+    if fpsx_has('gate', 'schedai'):
         out += fpsx_gate_patches(image, out)
     if fpsx_has('spawnsync', 'spawn60'):
         out += fpsx_spawn_patches(image, out)
+    if fpsx_has('ai60', 'probe'):
+        out += fpsx_ai_patches(image, out)
+    if fpsx_has('offscreen60', 'schedoff'):
+        out += fpsx_offscreen_patches(image, out, 2 if fpsx_has('offscreen60') else 1)
+    if fpsx_has('schedai', 'schedoff', 'schedcd'):
+        out += fpsx_sched_patches(image, out)
     return out
 # ---- Field of view (fov): a scale on the scene views' vertical FOV (view +0x274, degrees),
 # written live by the menu (gpu/shim: runtime_patch_variable(FOV_SCALE)). It applies where the

@@ -5,8 +5,8 @@ CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "dw8.manifest"
 
 // Version information shown in Explorer (Properties > Details) and Task Manager.
 1 VERSIONINFO
-FILEVERSION 0,1,1,0
-PRODUCTVERSION 0,1,1,0
+FILEVERSION 0,1,2,0
+PRODUCTVERSION 0,1,2,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -16,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "dw8port"
             VALUE "FileDescription", "Dynasty Warriors 8: Xtreme Legends"
-            VALUE "FileVersion", "0.1.1"
+            VALUE "FileVersion", "0.1.2"
             VALUE "InternalName", "DynastyWarriors8"
             VALUE "OriginalFilename", "DynastyWarriors8.exe"
             VALUE "ProductName", "DYNASTY WARRIORS 8: Xtreme Legends Complete Edition (PC port)"
-            VALUE "ProductVersion", "0.1.1"
+            VALUE "ProductVersion", "0.1.2"
             VALUE "Comments", "Native port of the PS4 version (CUSA00365). No game files included. Not affiliated with KOEI TECMO GAMES or Sony Interactive Entertainment."
         END
     END

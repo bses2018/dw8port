@@ -180,9 +180,9 @@ an objective, an ally or a cutscene does not trigger, or AI, hair or cloth behav
    high-frame-rate patch.
 3. Restart the game and load your last save.
 
-**Known case:** in *Escape from Luoyang* (Wei story), Diao Chan does not appear or does not
-lead you on above 60 FPS; at 60 it works. When something breaks, try 60 FPS first. In a bug
-report, say whether it also happens at 60.
+**Fixed in 0.1.2:** in *Escape from Luoyang* (Wei story), Diao Chan did not appear or did not
+lead you on above 60 FPS. When something else breaks, try 60 FPS first. In a bug report, say
+whether it also happens at 60.
 
 If the picture is broken after changing settings, close the game and delete `data\dw8port.ini`
 to return to the defaults. With "Native menu entries" on in the launcher (the default), the
@@ -193,10 +193,11 @@ anti-aliasing off).
 
 ## Known issues
 
-- **Story triggers above 60 FPS:** Escape from Luoyang is unplayable above 60 (see above).
-  Other triggers may be affected too; please report them.
-- **AI above 60 FPS:** a summoned horse may not come, enemy officers may struggle to reach you,
-  and NPCs can move oddly.
+- **Story triggers and AI above 60 FPS:** since 0.1.2 the AI's timed decisions and the units
+  out of sight run at the PS4's 60 Hz pace at any frame rate, while in-engine cutscenes keep
+  their own timing. This fixed Escape from Luoyang. Other triggers or AI behaviour (a summoned
+  horse that does not come, officers that struggle to reach you) may still be affected; please
+  report them, and say whether they also happen at 60.
 - **Physics above 60 FPS:** hair, capes, reins and weapon trails can move too fast, jitter or
   update every other frame. At 60 they look as on PS4.
 - **Slowdown:** if the PC cannot hold the chosen frame rate, the game slows down, as it does on
@@ -208,6 +209,8 @@ anti-aliasing off).
     if particles or effects look wrong, turn off "Shared GPU memory (fire performance fix)" in
     the launcher (Settings > Launch options) and please report it. Needs a GPU with
     `VK_EXT_external_memory_host` (NVIDIA and AMD have it); without it the game runs as before.
+    Since 0.1.2 the first minute of a battle no longer drops to about 50 FPS while the shared
+    buffers are found: the fire holds about 80-90 from the start.
   - **Missing particles:** some fire particles are drawn by the PS4's stream-out hardware,
     which the port does not emulate yet, so they are not drawn.
   - **Large fire shader (Display > Large effect shaders):** one fire compute shader is so

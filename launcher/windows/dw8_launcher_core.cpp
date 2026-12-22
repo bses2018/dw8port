@@ -1293,6 +1293,13 @@ LaunchResult Launch(const Paths& paths, const LauncherSettings& s, bool restarte
         args.insert(args.end(), {L"physics120", Widen("physics120hz=" + physics.substr(2))});
         phys = Widen("-physhz" + physics.substr(2));
     }
+    // Frame-rate switches (tools/dw8_patches.py fpsx=..., e.g. DW8_FPSX=nosched60e): the tool reads
+    // DW8_FPSX from the environment; the patch file gets its own name, or an old file would be reused.
+    if (const std::string fpsx = Narrow(EnvGet(env, L"DW8_FPSX")); !fpsx.empty() && fps != 60) {
+        std::string tag;
+        for (const char c : fpsx) tag += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+        phys += Widen("-x" + tag);
+    }
     // Model swaps: DW8_MODEL_POOL raises the model GPU pool blocks (the mods ask for it too).
     std::string pool = Narrow(EnvGet(env, L"DW8_MODEL_POOL"));
     if (!mod_pool.empty()) {

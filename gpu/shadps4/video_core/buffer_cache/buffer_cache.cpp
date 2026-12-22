@@ -233,7 +233,7 @@ void BufferCache::ExtendWriteFault(VAddr device_addr) {
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool assume_locks) {
     // ucport (shared buffers / hot readbacks): a guest thread's access that hit GPU data.
     if (share_tracking && !assume_locks) {
-        NoteHotCpuAccess(device_addr, is_write);
+        NoteHotCpuAccess(device_addr, size, is_write);
     }
     // ucport (UC_FAULT_DOWNLOAD_KB): such writes take the wide download below.
     const bool wide = fault_download_bytes != 0 && is_write;
