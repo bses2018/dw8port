@@ -39,7 +39,14 @@ public:
         vk::ImageLayout layout;
         vk::ImageUsageFlags usage;
     };
-    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
+    /// `writes`: false for a depth attachment that is only tested (dw8port): its native image
+    /// stays current, so the next native read needs no copy.
+    /// `feedback`: the draw also samples it (FeedbackSample came before): it keeps that layout.
+    Target Attachment(VideoCore::ImageId, const VideoCore::ImageViewInfo&, bool writes = true,
+                      bool feedback = false);
+    /// dw8port: the proxy of a colour target that the same draw samples (the fire's particles),
+    /// after a barrier for what was drawn into it before.
+    Target FeedbackSample(VideoCore::ImageId, const VideoCore::ImageViewInfo&);
     Target Read(VideoCore::ImageId, const VideoCore::ImageViewInfo&,
                 vk::PipelineStageFlags2 = vk::PipelineStageFlagBits2::eComputeShader,
                 vk::AccessFlags2 = vk::AccessFlagBits2::eShaderRead);
@@ -64,6 +71,9 @@ public:
         return !copying && tracked.contains(image_uid);
     }
     void ResolveAll();
+    /// dw8port: frees the proxies whose image the game's texture cache has deleted (a new stage
+    /// makes new render targets), once the GPU is done with them. Cheap; once in a while.
+    void Collect();
     bool debug = false; ///< UC_SCENE_DEBUG frame: print resolves and fills
 private:
     struct Entry {

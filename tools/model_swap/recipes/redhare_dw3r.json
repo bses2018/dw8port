@@ -2,7 +2,7 @@
   "name": "redhare_dw3r",
   "title": "Red Hare from DYNASTY WARRIORS 3: Complete Edition Remastered (H0059_HORSE2)",
   "notes": [
-    "Everything here was found on the first swap (STATUS.md 'Red Hare model swap'); the scripts are generic.",
+    "Everything here was found on the first swap; the scripts are generic.",
     "Bones: DW3R SK_* -> DW8 bone_N by hierarchy and rest position; physics chains (C002_LINE*) follow their nearest mapped ancestor."
   ],
   "source": {

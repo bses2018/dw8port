@@ -27,6 +27,16 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
 
 vk::UniqueDebugUtilsMessengerEXT CreateDebugCallback(vk::Instance instance);
 
+/// ucport: from dw8xl-pc-port de41c12. The device extension that lets a swapchain refuse exclusive
+/// fullscreen (VK_EXT_full_screen_exclusive), or nullptr when it is not wanted
+/// (UC_NO_EXCLUSIVE_FULLSCREEN unset) or the platform or the instance lacks it.
+const char* FullScreenExclusiveExtension();
+
+/// ucport: a VkSurfaceFullScreenExclusiveInfoEXT (disallowed) for a swapchain's pNext, or nullptr
+/// off Windows. Without it, NVIDIA's Windows driver may turn a window that covers the screen
+/// (borderless) into exclusive fullscreen: a mode switch, black screens on Alt+Tab.
+const void* FullScreenExclusiveOff();
+
 template <typename T>
 concept VulkanHandleType = vk::isVulkanHandleType<T>::value;
 

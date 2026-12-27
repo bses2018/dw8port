@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include "ucport_movie.h"
+#include "ucport_cutscene.h"
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -16,6 +17,7 @@
 #endif
 #include "common/assert.h"
 #include "ucport_toggles.h"
+#include "ucport_frame_timeline.h"
 #include "ucport_settings.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
@@ -298,6 +300,7 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
 }
 
 void VideoOutDriver::Flip(const Request& req) {
+    UcTimeline::MaybePrint(); // UC_DRAW_PROFILE
     // Update HDR status before presenting, then present the frame (ucport: on the swap thread).
     RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr] {
         presenter->SetHDR(hdr);
@@ -626,7 +629,7 @@ void VideoOutDriver::Flip(const Request& req) {
                 last_marks = marks;
             }
             {
-                // dw8port (UC_WRITE_WINDOW, agents/parallel_gpu.md): windows opened ahead of
+                // dw8port (UC_WRITE_WINDOW): windows opened ahead of
                 // sequential guest writers, and whether uploads undo them. Printed only while
                 // windows open. "pages ahead" are the faults saved if nothing undoes them;
                 // "re-faults" are window pages that faulted after an upload re-protected them
@@ -653,7 +656,7 @@ void VideoOutDriver::Flip(const Request& req) {
                 std::copy(std::begin(now_w), std::end(now_w), std::begin(last_w));
             }
             if (UcStats::pinned_pages.load() != 0 || UcStats::pinned_copies.load() != 0) {
-                // dw8port (UC_PINNED_POOL): the pinned particle vertex pool (agents/fire_cost.md).
+                // dw8port (UC_PINNED_POOL): the pinned particle vertex pool.
                 static u64 last_p[7];
                 const u64 now_p[7] = {UcStats::pinned_copies.load(),
                                       UcStats::pinned_copy_bytes.load(),
@@ -728,6 +731,8 @@ void VideoOutDriver::Flip(const Request& req) {
         }
     }
 
+    UcTimeline::Mark(UcTimeline::FlipShown); // UC_DRAW_PROFILE
+
     // Reset prev flip label
     if (port->prev_index != -1) {
         port->buffer_labels[port->prev_index] = 0;
@@ -772,6 +777,7 @@ void WaitEopFlipsReached(u64 count, u32 timeout_ms) {
 
 bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
                                 bool is_eop /*= false*/) {
+    UcTimeline::Mark(UcTimeline::FlipRequest); // UC_DRAW_PROFILE
     {
         std::unique_lock lock{port->port_mutex};
         if (index != -1 && port->flip_status.flip_pending_num > 16) {
@@ -802,6 +808,7 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 }
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
+    UcTimeline::Timed prepare{UcTimeline::FlipPrepare}; // UC_DRAW_PROFILE
     Vulkan::Frame* frame;
     if (index == -1) {
         frame = presenter->PrepareBlankFrame(false);
@@ -826,8 +833,9 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 }
 
 void VideoOutDriver::PresentThread(std::stop_token token) {
-    const std::chrono::nanoseconds vblank_period(1000000000 /
-                                                 EmulatorSettings.GetVblankFrequency());
+    // dw8port: 60 Hz while a cutscene plays (ucport_cutscene.h), else the session's rate.
+    unsigned vblank_hz = EmulatorSettings.GetVblankFrequency();
+    std::chrono::nanoseconds vblank_period(1000000000 / vblank_hz);
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     Common::SetCurrentThreadRealtime(vblank_period);
@@ -888,9 +896,56 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         return UcSettings::Get().frame_pacing.load(std::memory_order_relaxed) == 1;
     };
     bool late_ok = false;
+    // dw8port: UC_LATE_VBLANK (on; 0 turns it off). The game's frame limiter waits for
+    // the vblank count to advance before it starts a frame. After a late flip the grid restarts,
+    // but the count only advanced at the next tick, a whole period later: the game then began its
+    // frame at that tick, was late again, and stayed at period + its own frame work (10.4-12.7 ms
+    // at 117 Hz) with the GPU and the CPU idle. Now the late flip is itself the vblank of the
+    // restarted grid, and the next tick does not count again unless it shows a frame: still one
+    // count per frame. Live: toggle bit LateVblankOff.
+    static const bool late_vblank_env = [] {
+        const char* env = std::getenv("UC_LATE_VBLANK");
+        return !(env && env[0] == '0');
+    }();
+    if (late_vblank_env) {
+        std::printf("Frame pacing: late flips count as vblanks (UC_LATE_VBLANK=0 turns it off)\n");
+    }
+    bool late_flip_counted = false;
+    const auto signal_vblank = [&] {
+        auto& vblank_status = main_port.vblank_status;
+        // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
+        std::scoped_lock lock{main_port.vo_mutex};
+
+        // Trigger flip events for the port
+        for (auto event : main_port.vblank_events) {
+            auto equeue = Kernel::GetEqueue(event);
+            if (equeue != nullptr) {
+                equeue->TriggerEvent(
+                    static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
+                    Kernel::OrbisKernelEvent::Filter::VideoOut,
+                    reinterpret_cast<void*>(
+                        static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
+                        (vblank_status.count << 16)));
+            }
+        }
+
+        // Update vblank status
+        vblank_status.count++;
+        vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
+        vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
+        main_port.vblank_cv.notify_all();
+        UcTimeline::Mark(UcTimeline::VblankCount); // UC_DRAW_PROFILE
+    };
 
     while (!token.stop_requested()) {
+        if (const unsigned hz = UcCutscene::Update(EmulatorSettings.GetVblankFrequency());
+            hz != vblank_hz) {
+            vblank_hz = hz;
+            vblank_period = std::chrono::nanoseconds(1000000000 / hz);
+            timer = Common::AccurateTimer{vblank_period};
+        }
         timer.Start();
+        UcTimeline::Add(UcTimeline::VblankTicks); // UC_DRAW_PROFILE
         const auto tick_deadline = std::chrono::steady_clock::now() + vblank_period;
 
         if (DebugState.IsGuestThreadsPaused()) {
@@ -906,6 +961,7 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         const bool variable = variable_pacing();
         const bool immediate_flips = !vblank_paced && (immediate_env_on || variable);
         const bool flip_slot = period.count() == 0 || now >= next_flip;
+        bool shown = false;
         if (flip_slot && vblank_status.count % (main_port.flip_rate + 1) == 0) {
             const auto request = receive_request();
             if (request && period.count() != 0) {
@@ -920,36 +976,20 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                     }
                 }
                 late_ok = variable; // this tick showed nothing: the next frame is late
+                UcTimeline::Add(UcTimeline::EmptyTicks);
             } else {
                 Flip(request);
                 FRAME_END;
                 late_ok = false;
+                shown = true;
             }
         }
 
-        {
-            // Needs lock here as can be concurrently read by `sceVideoOutGetVblankStatus`
-            std::scoped_lock lock{main_port.vo_mutex};
-
-            // Trigger flip events for the port
-            for (auto event : main_port.vblank_events) {
-                auto equeue = Kernel::GetEqueue(event);
-                if (equeue != nullptr) {
-                    equeue->TriggerEvent(
-                        static_cast<u64>(OrbisVideoOutInternalEventId::Vblank),
-                        Kernel::OrbisKernelEvent::Filter::VideoOut,
-                        reinterpret_cast<void*>(
-                            static_cast<u64>(OrbisVideoOutInternalEventId::Vblank) |
-                            (vblank_status.count << 16)));
-                }
-            }
-
-            // Update vblank status
-            vblank_status.count++;
-            vblank_status.process_time = Libraries::Kernel::sceKernelGetProcessTime();
-            vblank_status.tsc = Libraries::Kernel::sceKernelReadTsc();
-            main_port.vblank_cv.notify_all();
+        // The late flip that restarted the grid was this tick's vblank already (see above).
+        if (!late_flip_counted || shown) {
+            signal_vblank();
         }
+        late_flip_counted = false;
 
         if (!immediate_flips || main_port.flip_rate != 0) {
             timer.End();
@@ -970,6 +1010,11 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
                         Flip(request);
                         FRAME_END;
                         late_ok = false;
+                        UcTimeline::Add(UcTimeline::LateFlips);
+                        if (late_vblank_env && !UcToggle::Disabled(UcToggle::LateVblankOff)) {
+                            signal_vblank();
+                            late_flip_counted = true;
+                        }
                         // The grid restarts here: no wait is pending, so Start() only marks this
                         // present as the tick's start; End() below then schedules the next tick
                         // one period from now.

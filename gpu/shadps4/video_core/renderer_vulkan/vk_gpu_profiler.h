@@ -32,6 +32,9 @@ public:
     /// Starts a segment labelled `key`; `describe` names it the first time the key is seen.
     template <typename Describe>
     void Mark(u64 key, Describe&& describe) {
+        if (!active) {
+            return;
+        }
         if (!described.contains(key)) {
             described.emplace(key, describe());
         }
@@ -64,6 +67,10 @@ private:
     static constexpr u32 NumSlices = 4;
     static constexpr u32 SliceQueries = 4096;
     static inline GpuProfiler* instance_ptr = nullptr;
+    /// dw8port (UC_GPU_PROFILE_FILE): measures only while that file exists.
+    bool active = true;
+    const char* switch_file = nullptr;
+    u32 polls = 0;
 
     vk::Device device;
     Scheduler& scheduler;

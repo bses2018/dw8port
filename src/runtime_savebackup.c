@@ -1,4 +1,4 @@
-/* dw8port: automatic save backups at launch (work/agents/extras.md). Off by default.
+/* dw8port: automatic save backups at launch. Off by default.
  *
  * With save_backups=N in dw8port.ini (UC_CONFIG; menu GAME > Save backups) or DW8_SAVE_BACKUPS=N,
  * each launch copies <user>/savedata to <user>/savedata_backups/<YYYYMMDD-HHMMSS>/ before the game

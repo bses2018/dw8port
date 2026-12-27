@@ -116,11 +116,30 @@ public:
     /// GPU thread: counts whether a prepared draw was used; prints every 5 s (UC_FRAME_STATS).
     void Count(bool used);
 
+    /// dw8port (UC_PREP_SEGMENT): a run of a command buffer's packets
+    /// holding up to PrepSegment() draws, scanned, claimed and prepared on its own.
+    struct Segment {
+        u32 begin_word{}, end_word{}; ///< packets [begin, end) of Submission::commands
+        u32 first_draw{}, num_draws{};
+        u64 start_checksum{};   ///< set by the scanner
+        u64 start_regs_hash{};  ///< UC_PREP_SEGMENT_VERIFY: the scanner's registers at its start
+        AmdGpu::RegDelta delta; ///< registers written in the segment, values at its end
+        std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker
+        std::atomic<bool> scanned{false};
+        std::atomic<bool> claimed{false};
+    };
+
     struct Submission {
         u64 seq{};
         std::vector<u32> commands;
         std::unique_ptr<PreparedDraw[]> draws;
         u32 num_draws{};
+        std::unique_ptr<Segment[]> segments; ///< null: the whole buffer is one unit (default)
+        u32 num_segments{};
+        /// dw8port (UC_PREP_POOL): `commands` and `draws` (this many slots) go back to a pool.
+        u32 draws_capacity{};
+        bool pooled{};
+        ~Submission();
         std::vector<std::unique_ptr<u32[]>> flat_chunks; ///< from the claiming worker
         u64 start_checksum{}, end_checksum{}; ///< set by the scanner
         AmdGpu::RegDelta delta;                ///< registers written, values at the end
@@ -160,6 +179,13 @@ public:
 
 private:
     u32 current_draw = 0;
+    /// dw8port (UC_PREP_SEGMENT): draws per segment (0: off), and the GPU thread's position in
+    /// its submission for the workers (a hint: a stale value only loses a preparation).
+    u32 segment_draws = 0;
+    std::atomic<u32> gpu_draw{0};
+    /// UC_PREP_SEGMENT_VERIFY: segments a worker started, and those it reached with registers
+    /// other than the scanner's (its prepared pipelines would be selected from wrong state).
+    std::atomic<u64> verify_segments{0}, verify_state_mismatches{0};
     u64 used = 0, unused = 0;
     u32 worker_count = 0; ///< fixed before the worker threads start
     std::jthread scanner;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Dynasty Warriors 8's PS4 trophies as the port's achievements (work/agents/extras.md).
+"""Dynasty Warriors 8's PS4 trophies as the port's achievements.
 
     python tools/dw8_achievements.py [extract] --game <CUSA00365> --user <work/user> [--key HEX]
                                      [--lang N] [--names FILE] [--force]

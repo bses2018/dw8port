@@ -18,7 +18,7 @@ spec.json: {"chains": [{"parent": 27,                    # root bone (its world 
                        }]}
 Writes <out.g1m> and <spec>.out.json ({"chains": [{"bones": [...], "g1mm": [...], "nunid": k}]}).
 
-Formats (checked against DW8's own Red Hare, see STATUS.md "NUNO chain"):
+Formats (checked against DW8's own Red Hare):
   G1MS: u32 jointDataOffset, u32 0, u16 bones, u16 ids, u16 layer (= 1 + chains), u16 0, u16 ids[],
     u16 last non-physics bone, u16 per chain (bones - 1), pad to 16, then bones (48 B): f3 scale,
     i32 parent, f4 quaternion xyzw, f4 position; world = parent @ local (column vectors, [R | p]).

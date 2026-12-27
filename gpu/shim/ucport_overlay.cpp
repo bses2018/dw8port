@@ -17,15 +17,24 @@
 
 #include <SDL3/SDL.h>
 #include "ucport_cheats.h"
+#include "ucport_cutscene.h"
 #include "ucport_extras.h"
+#include "ucport_hdr.h"
+#include "ucport_frame_gen.h"
+#include "ucport_menu_open.h"
 #include "ucport_native_menu.h"
+#include "ucport_fps_probe.h"
 #include "ucport_passes.h"
 #include "ucport_aspect.h"
 #include "ucport_settings.h"
 #include "ucport_toggles.h"
+#ifdef _WIN32
+#include <windows.h> // GetWindowsDirectoryA (the menu's serif)
+#endif
 #include "imgui.h"
 #include "imgui_internal.h" // ImRect
 #include "imgui_impl_vulkan.h"
+#include "video_core/renderer_vulkan/scene_resolution.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/sampler.h"
@@ -92,6 +101,11 @@ ImFont* font_bold = nullptr;   // Barlow Condensed Bold
 std::chrono::steady_clock::time_point last_present{};
 float last_present_ms = 0.0f;
 float frame_ms_avg = 0.0f;
+// dw8port: frame generation: the game's own frames (not the generated ones), and when a
+// generated frame was last shown.
+std::chrono::steady_clock::time_point last_game_present{};
+std::chrono::steady_clock::time_point last_generated_present{};
+float game_ms_avg = 0.0f;
 
 extern "C" void* runtime_patch_variable(std::uint64_t offset, std::uint64_t length);
 // runtime_pad.c: keyboard and mouse bindings (KEYBOARD tab).
@@ -373,6 +387,10 @@ void LoadBackdrop(const Vulkan::Instance& instance) {
 
 // ---- Settings helpers ----------------------------------------------------------------------
 
+// dw8port: the start-up banner's first frame; zero until the first present and when it is done.
+std::chrono::steady_clock::time_point banner_from{};
+bool banner_done = false;
+
 void SetOpen(bool value) {
     if (menu_open.exchange(value) == value) {
         return;
@@ -503,6 +521,8 @@ constexpr Optimization suspect_optimizations[] = {
     {UcToggle::RegionCache, "Region cache"},
     {UcToggle::PageTrackingEarlyExit, "Page tracking early exit"},
     {UcToggle::PipelinedAsyncCompute, "Pipelined async compute"},
+    // dw8port: does nothing when the game was started with UC_SHARED_ORDER=0.
+    {UcToggle::SharedOrderOff, "Fence order for shared memory (off: fire can flash white)"},
 };
 
 void SetDisabledOptimizations(std::uint64_t value) {
@@ -531,6 +551,7 @@ bool NeedsRestart() {
     bool restart = mods_changed_flag || s.object_motion != s.startup_object_motion ||
                    s.hair_aa != s.startup_hair_aa ||
                    s.live_resolution != s.startup_live_resolution ||
+                   s.hdr != s.startup_hdr || // dw8port: the swapchain's format is chosen at start
                    UcSettings::ResolutionNeedsRestart();
     return restart;
 }
@@ -538,7 +559,7 @@ bool NeedsRestart() {
 // ---- Menu model: a tab is a list of rows, rebuilt each frame -------------------------------
 
 struct Row {
-    enum class Kind { Toggle, Choice, Action, Header };
+    enum class Kind { Toggle, Choice, Action, Header, Slider, Group };
     Kind kind = Kind::Toggle;
     std::string label;
     std::string help;
@@ -556,6 +577,13 @@ struct Row {
     std::function<void()> action;
     std::function<void(int)> action_dir; // dw8port: with the direction (left -1, confirm 0, right 1)
     std::string value;                   // dw8port: shown instead of SELECT (key bindings)
+    // Slider (dw8port): `value` is shown beside the bar; `mark` is the game's own value.
+    float low = 0.0f, high = 1.0f, step = 1.0f, at = 0.0f, mark = 0.0f;
+    std::function<void(float)> slide;
+    // Group (dw8port): a drop-down. `value` is shown while it is closed; its rows follow it.
+    bool open = false;
+    bool child = false; // stands in a group
+    std::string longest_help; // of the group's rows, open or not: the help box keeps its height
 };
 
 Row Header(const char* label) {
@@ -564,6 +592,68 @@ Row Header(const char* label) {
     row.label = label;
     row.enabled = false;
     return row;
+}
+
+// dw8port: drop-downs (which are open: ucport_menu_open.h, kept in the settings file).
+Row Group(const char* name, const char* help, bool starts_open, std::string summary) {
+    Row row;
+    row.kind = Row::Kind::Group;
+    row.label = name;
+    row.help = help;
+    row.open = UcMenuOpen::Get(name, starts_open);
+    row.value = std::move(summary);
+    row.set_on = [key = std::string(name), open = row.open](bool on) {
+        if (on != open) {
+            UcMenuOpen::Set(key, on);
+            dirty = true;
+        }
+    };
+    return row;
+}
+
+/// The group's heading, then its rows when it is open.
+void AddGroup(std::vector<Row>& to, Row group, std::vector<Row> rows) {
+    if (rows.empty()) {
+        return;
+    }
+    const bool open = group.open;
+    for (const Row& row : rows) {
+        if (row.help.size() > group.longest_help.size()) {
+            group.longest_help = row.help;
+        }
+    }
+    to.push_back(std::move(group));
+    for (auto& row : rows) {
+        if (open) {
+            row.child = true;
+            to.push_back(std::move(row));
+        }
+    }
+}
+
+/// Takes the named rows out of `from`, in this order.
+std::vector<Row> Take(std::vector<Row>& from, std::initializer_list<const char*> names) {
+    std::vector<Row> out;
+    for (const char* name : names) {
+        for (size_t i = 0; i < from.size(); ++i) {
+            if (from[i].label == name) {
+                out.push_back(std::move(from[i]));
+                from.erase(from.begin() + std::ptrdiff_t(i));
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+/// What a row is set to, for a closed group.
+std::string ValueOf(const std::vector<Row>& rows, const char* name) {
+    for (const Row& row : rows) {
+        if (row.label == name) {
+            return row.kind == Row::Kind::Toggle ? (row.get_on() ? "On" : "Off") : row.kind == Row::Kind::Choice ? row.options[row.index] : row.value;
+        }
+    }
+    return {};
 }
 
 Row Toggle(const char* label, std::atomic<bool>& value, const char* help) {
@@ -628,12 +718,13 @@ void AddRestartRow(std::vector<Row>& rows) {
                              UcSettings::Save();
                              runtime_restart();
                          });
-    restart.badge = "RESTART";
     rows.push_back(std::move(restart));
 }
 
 std::vector<Row> EffectsTab();
 std::vector<Row> GraphicsTab();
+#include "ucport_hdr_menu.inc" // dw8port: AddHdrRows (HDR rows of the DISPLAY tab)
+#include "ucport_frame_gen_menu.inc" // dw8port: AddFrameGenRows (frame generation row)
 
 std::vector<Row> DisplayTab() {
     auto& s = UcSettings::Get();
@@ -648,8 +739,9 @@ std::vector<Row> DisplayTab() {
                       "2560x1080 (21:9)", "3440x1440 (21:9)", "5120x2160 (21:9)",
                       "5120x1440 (32:9)", "1920x1200 (16:10)", "2560x1600 (16:10)"},
                      s.output_res,
-                     "The resolution the game renders at, natively (not an upscale): the engine "
-                     "is patched at start to this size. Higher looks sharper and costs GPU time. "
+                     "The size of the finished picture, HUD and text included. The 3D scene is "
+                     "drawn at this size too, unless Upscaling (below) draws it smaller. Higher "
+                     "looks sharper and costs GPU time. "
                      "21:9, 32:9 and 16:10 sizes widen the 3D view (no stretching) and lay the HUD "
                      "out as chosen below; on a 16:9 screen they show letterboxed (a test). "
                      "Applied after a restart.");
@@ -665,7 +757,7 @@ std::vector<Row> DisplayTab() {
                          "spreads the game's 1920x1080 layout over the whole screen. Applied after "
                          "a restart.");
         if (UcAspect::IsSixteenNine()) {
-            hud.badge = "16:9";
+            hud.badge = "Only for wide or 16:10 sizes";
         } else if (s.hud_layout != s.startup_hud_layout) {
             hud.badge = "RESTART";
         }
@@ -674,7 +766,10 @@ std::vector<Row> DisplayTab() {
     std::vector<std::string> rates;
     for (int r = 0; r < UcSettings::FrameRateCount; ++r) {
         const int fps = UcSettings::FrameRates[r];
-        rates.push_back(fps == 60 ? "60 FPS (original)" : fps ? std::to_string(fps) + " FPS" : "Unlocked");
+        rates.push_back(fps == 60   ? "60 FPS (original)"
+                        : fps == 30 ? "30 FPS (low-end PCs)"
+                        : fps       ? std::to_string(fps) + " FPS"
+                                    : "Unlocked");
     }
     // dw8port: the game's frame rate is a patch at start (its speed is tied to frames).
     Row rate = Choice("Frame rate", rates, s.frame_rate,
@@ -687,7 +782,7 @@ std::vector<Row> DisplayTab() {
     if (FrameRateFromScript() && !EnvSet("DW8_FRAME_RATE_SETTING")) {
         rate.enabled = false;
         rate.options = {"Set by the launch script"};
-        rate.index = 0;
+        rate.index = 0; // the only option
         rate.help = "UC_VBLANK_HZ / UC_FPS_LIMIT (UNCAPPED=1, FPS_LIMIT in run_u1.sh) set the "
                     "frame rate for this session. Launch without them to use this setting.";
     }
@@ -714,6 +809,7 @@ std::vector<Row> DisplayTab() {
         }
         rows.push_back(std::move(vsync));
     }
+    AddHdrRows(rows); // dw8port: HDR output (ucport_hdr_menu.inc)
     {
         // dw8port: variable frame pacing (tools/dw8_patches.py FPS_VAR; the presenter flips late
         // frames at once).
@@ -729,6 +825,7 @@ std::vector<Row> DisplayTab() {
         }
         rows.push_back(std::move(pacing));
     }
+    AddFrameGenRows(rows); // dw8port: frame generation (ucport_frame_gen_menu.inc)
     rows.push_back(Choice("Anisotropic filtering", {"Game", "2x", "4x", "8x", "16x"}, s.anisotropy,
                           "Keeps ground and wall textures sharp into the distance and at shallow "
                           "angles. Game uses the original setting; 16x is the PC standard and costs "
@@ -775,23 +872,85 @@ std::vector<Row> GraphicsTab() {
     // TAA / FSR 3.1 / DLAA: temporal anti-aliasing of the HDR scene at native resolution, with
     // the camera from the G-buffer constants (CameraMotion::OnDw8Constants).
     {
-        std::vector<std::string> modes = {"Off", "FXAA", "TAA", "FSR 3.1 (native)", "DLAA"};
+        std::vector<std::string> modes = {"Off", "FXAA", "TAA", "FSR 3.1", "DLSS / DLAA"};
         if (!UcSettings::Get().dlss_supported) {
-            modes.back() = "DLAA (FSR 3.1 here)";
+            modes.back() = "DLSS (FSR 3.1 here)";
         }
         rows.push_back(Choice("Anti-aliasing", std::move(modes), UcSettings::Get().aa_mode,
                               "Smooths jagged edges on the 3D scene; the HUD and text stay sharp. "
                               "FXAA: a cheap filter for any graphics card, slightly soft. TAA, "
-                              "FSR 3.1 and DLAA (NVIDIA RTX) also smooth shimmering edges and fine "
-                              "detail over several frames at native resolution; fast-moving "
-                              "characters can ghost slightly. Applied live."));
+                              "FSR 3.1 (any card) and DLSS (NVIDIA RTX) also smooth shimmering "
+                              "edges and fine detail over several frames; fast-moving characters "
+                              "can ghost slightly. FSR 3.1 and DLSS can also upscale, see the next "
+                              "row; at full size DLSS is DLAA. Applied live."));
+        {
+            auto& v = UcSettings::Get();
+            const int output = v.startup_output_res;
+            const u32 out_w = u32(UcSettings::OutputWidths[output]);
+            const u32 out_h = u32(UcSettings::OutputHeights[output]);
+            std::vector<std::string> sizes;
+            for (int p = 0; p < UcSettings::PresetCount; ++p) {
+                const auto size = Vulkan::SceneResolution::ForPreset(p, {out_w, out_h});
+                sizes.push_back(p == UcSettings::NativeAA
+                                    ? std::string{"Off (full size)"}
+                                    : std::string{UcSettings::PresetName(p)} + " " +
+                                          std::to_string((size.width * 100 + out_w / 2) / out_w) +
+                                          "% (" + std::to_string(size.width) + "x" +
+                                          std::to_string(size.height) + ")");
+            }
+            Row up = Choice("Upscaling", std::move(sizes), v.preset,
+                            "Draws the 3D scene at a percentage of your resolution (width and height) and rebuilds the full "
+                            "picture from several frames: more FPS when the graphics card is the "
+                            "limit. The HUD and text stay at full size. Ultra Quality looks closest "
+                            "to full size; Ultra Performance is for 4K only. Off looks best. Needs "
+                            "Anti-aliasing = FSR 3.1 or DLSS. Not in 2-player split screen. "
+                            "Applied live.");
+            up.enabled = UcSettings::UpscalingAvailable();
+            if (!up.enabled) {
+                up.badge = "Needs FSR 3.1 or DLSS";
+            }
+            rows.push_back(std::move(up));
+        }
+        {
+            // dw8port: one row for the method in use; each keeps its own value.
+            auto& v = UcSettings::Get();
+            const bool dlss = v.aa_mode == UcSettings::AaDlaa && v.dlss_supported;
+            auto& strength = dlss ? v.dlss_sharpness : v.sharpness;
+            Row sharp;
+            sharp.kind = Row::Kind::Slider;
+            sharp.label = "Sharpness";
+            sharp.help = "Sharpens the 3D scene after DLSS or FSR 3.1 (AMD's RCAS filter); the HUD is "
+                         "left alone. DLSS and FSR each remember their own value. Too much makes edges "
+                         "glow and shimmer. The mark is the default (DLSS 0%, FSR 30%); Confirm goes "
+                         "back to it. Applied live.";
+            sharp.low = 0.0f;
+            sharp.high = 100.0f;
+            sharp.step = 5.0f;
+            sharp.mark = dlss ? 0.0f : 30.0f;
+            sharp.at = std::clamp(std::round(strength.load() * 100.0f), 0.0f, 100.0f);
+            if (!dlss && !v.sharpen) sharp.at = 0.0f;
+            sharp.value = std::to_string(int(sharp.at)) + "%";
+            sharp.slide = [&v, &strength, dlss](float to) {
+                const float value = std::clamp(std::round(to), 0.0f, 100.0f) / 100.0f;
+                if (!dlss) v.sharpen = value > 0.0f;
+                if (value != strength.load()) {
+                    strength = value;
+                    dirty = true;
+                }
+            };
+            sharp.enabled = v.aa_mode == UcSettings::AaDlaa || v.aa_mode == UcSettings::AaFsr3;
+            if (!sharp.enabled) sharp.badge = "Needs FSR 3.1 or DLSS";
+            rows.push_back(std::move(sharp));
+        }
         if (UcSettings::Get().dlss_supported) {
             Row model = Choice("DLSS model",
                                {"Default (K)", "J", "K", "L", "M", "F (lighter)"},
                                UcSettings::Get().dlss_model,
-                               "The DLAA network. K (the default) is NVIDIA's transformer model: "
+                               "The DLSS network. K (the default) is NVIDIA's transformer model: "
                                "the sharpest and most stable, and the heaviest. F is the older, "
-                               "lighter CNN model. Applied live. Only with Anti-aliasing = DLAA.");
+                               "lighter CNN model. Applied live. Only with Anti-aliasing = DLSS. A DLSS "
+                               "override in the NVIDIA app (global or for this game) can replace this "
+                               "choice: turn it off for this game to use the model picked here.");
             model.enabled = UcSettings::Get().aa_mode == UcSettings::AaDlaa;
             rows.push_back(std::move(model));
         }
@@ -804,12 +963,11 @@ std::vector<Row> GraphicsTab() {
         taa.enabled = UcSettings::Get().aa_mode == UcSettings::AaTaa;
         rows.push_back(std::move(taa));
         // dw8port (tests): the motion vectors the temporal AA gets (upscale_merge.comp mode 2).
-        rows.push_back(Choice("AA debug view", {"Off", "Reactive mask", "Motion vectors", "Hair mask"},
+        rows.push_back(Choice("AA debug view", {"Off", "Reactive mask", "Motion vectors"},
                               UcSettings::Get().debug_view,
                               "Test view for TAA / FSR / DLAA: Motion vectors shows the motion per "
                               "pixel (red/green = how far it moved; blue = the model's own "
-                              "motion, not only the camera's); Hair mask shows the strand hair "
-                              "mask in green (Hair anti-ghosting). Leave Off for play."));
+                              "motion, not only the camera's). Leave Off for play."));
     }
     return rows;
 }
@@ -855,24 +1013,64 @@ std::vector<Row> EffectsTab() {
     return rows;
 }
 
+// dw8port: the DISPLAY page of this menu: DisplayTab's rows in drop-downs. Rows that do nothing
+// with the other choices are left out, and the test views are on the ADVANCED page.
+std::vector<Row> DisplayPage() {
+    auto& s = UcSettings::Get();
+    std::vector<Row> all = DisplayTab(), rows = Take(all, {"Apply and restart the game"});
+    const bool wide = !UcAspect::IsSixteenNine(), dlss = s.aa_mode == UcSettings::AaDlaa, fsr = s.aa_mode == UcSettings::AaFsr3;
+    const auto drop = [&all](const char* name) { Take(all, {name}); };
+    if (!wide) drop("HUD on wide screens");
+    if (!dlss) drop("DLSS model");
+    if (!dlss && !fsr) drop("Upscaling"), drop("Sharpness");
+    if (s.aa_mode != UcSettings::AaTaa) drop("TAA mode");
+    if (!s.hdr) drop("HDR peak brightness"), drop("HDR paper white"), drop("HDR highlights");
+    drop("AA debug view");
+    drop("HDR test view");
+
+    auto screen = Take(all, {"Fullscreen", "Resolution", "HUD on wide screens", "Show FPS"});
+    const std::string size = ValueOf(screen, "Resolution");
+    AddGroup(rows, Group("Screen", "Window, resolution and the frame rate counter.", true, size.substr(0, size.find(" ("))), std::move(screen));
+    auto rate = Take(all, {"Frame rate", "Frame generation", "G-Sync / VRR", "V-Sync", "Frame pacing"});
+    const std::string fps = ValueOf(rate, "Frame rate");
+    AddGroup(rows, Group("Frame rate", "How many pictures a second the game makes and how they reach the display.", true, fps.substr(0, fps.find(" ("))), std::move(rate));
+    auto edges = Take(all, {"Anti-aliasing", "Upscaling", "Sharpness", "DLSS model", "TAA mode"});
+    AddGroup(rows, Group("Anti-aliasing and upscaling", "Smooth edges, and more FPS by drawing the 3D scene smaller.", false, ValueOf(edges, "Anti-aliasing")), std::move(edges));
+    auto hdr = Take(all, {"HDR", "HDR peak brightness", "HDR paper white", "HDR highlights"});
+    AddGroup(rows, Group("HDR", "Output in high dynamic range, with the brightness of your display.", false, ValueOf(hdr, "HDR")), std::move(hdr));
+    AddGroup(rows, Group("Textures and effects", "Texture sharpness, HD textures, depth of field and heavy effects.", false, ""), std::move(all));
+    return rows;
+}
+
 std::vector<Row> GameTab() {
     auto& s = UcSettings::Get();
     std::vector<Row> rows;
     {
-        // dw8port: the scene camera's field of view (tools/dw8_patches.py fov, applied live).
-        std::vector<std::string> steps;
-        for (int p = 70; p <= 150; p += 5) {
-            steps.push_back(p == 100 ? std::string("100% (game)") : std::to_string(p) + "%");
-        }
-        static std::atomic<int> fov_step{6};
-        fov_step = std::clamp((s.fov.load() - 70 + 2) / 5, 0, int(steps.size()) - 1);
-        Row fov = Choice("Field of view", steps, fov_step,
-                         "How wide the camera sees, in percent of the game's own view. Higher "
-                         "shows more around your officer. Applied live.");
-        fov.choose = [&s, names = steps](int i) {
-            s.fov = 70 + i * 5;
-            dirty = true;
-            std::printf("Menu: \"Field of view\" -> %s\n", names[i].c_str());
+        // dw8port: the scene camera's field of view (tools/dw8_patches.py fov, applied live). The
+        // setting is in percent of the game's 40 degrees from top to bottom; shown as the degrees
+        // from side to side on a 16:9 screen (66 in the game), as most games count it.
+        const auto degrees = [](float percent) {
+            return 2.0f * std::atan(std::tan(percent * 0.2f * 0.01745329f) * 16.0f / 9.0f) * 57.29578f;
+        };
+        Row fov;
+        fov.kind = Row::Kind::Slider;
+        fov.label = "Field of view";
+        fov.help = "How much the camera sees from side to side. Further right shows more around "
+                   "your officer. The mark is the game's own view; Confirm goes back to it. "
+                   "Cutscenes always keep the game's own view. Applied live.";
+        fov.low = std::round(degrees(70.0f));
+        fov.high = std::round(degrees(150.0f));
+        fov.mark = std::round(degrees(100.0f));
+        fov.step = 2.0f;
+        fov.at = std::round(degrees(float(s.fov.load())));
+        fov.value = std::to_string(int(fov.at)) + "\xc2\xb0";
+        fov.slide = [&s](float to) {
+            const float across = std::tan(to * 0.5f * 0.01745329f) * 9.0f / 16.0f;
+            const int percent = std::clamp(int(std::lround(std::atan(across) * 57.29578f / 0.2f)), 70, 150);
+            if (percent != s.fov) {
+                s.fov = percent;
+                dirty = true;
+            }
         };
         if (!FovScale()) {
             fov.enabled = false;
@@ -880,11 +1078,46 @@ std::vector<Row> GameTab() {
         }
         rows.push_back(std::move(fov));
     }
+    {
+        // dw8port: the horse the player starts on in Story / Musou (normally the officer's own).
+        const int start = UcCheats::StartMount();
+        std::vector<std::string> names{"Officer's own"};
+        for (int k = 0; k < UcCheats::MountCount(); ++k) {
+            names.emplace_back(UcCheats::MountName(k));
+        }
+        static std::atomic<int> start_index{0};
+        start_index = start >= 0 ? start + 1 : 0;
+        Row row = Choice("Starting mount (Story / Musou)", names, start_index,
+                         "The horse you start on in Story and Musou modes, where the game picks "
+                         "one per officer (only Guan Yu and Lu Bu ride Red Hare). Applies from the "
+                         "next battle. Ambition and Free mode use your stable as usual.");
+        row.choose = [names](int i) {
+            UcCheats::SetStartMount(i - 1);
+            std::printf("Menu: \"Starting mount\" -> %s\n", names[i].c_str());
+        };
+        if (start == -2) {
+            row.enabled = false;
+            row.badge = "UNAVAILABLE";
+        }
+        rows.push_back(std::move(row));
+    }
+    // dw8port: the officer aura (red / blue flames) on your character (UcCheats::UpdateAura).
+    rows.push_back(Choice("Rage aura", {"Off", "While in Rage", "Always"},
+                          UcCheats::AuraModeSetting(),
+                          "The flame aura some enemy officers have (Lu Bu), on your character: "
+                          "while Rage mode is active, or all the time. Applied live."));
+    if (UcCheats::AuraModeSetting() != UcCheats::AuraOff) {
+        rows.push_back(Choice("Rage aura colour", {"Red", "Blue"}, UcCheats::AuraColourSetting(),
+                              "Red: the enraged officers' aura. Blue: the other aura the game has."));
+    }
     rows.push_back(Choice("Button icons", {"Auto", "PlayStation 4", "Xbox", "Nintendo Switch", "PlayStation 5"},
                           s.button_icons,
                           "Button glyphs in the game's prompts and in this menu. Auto follows "
                           "the controller you use (this menu shows keyboard keys when you use "
                           "the keyboard)."));
+    rows.push_back(Toggle("Start-up banner", s.menu_banner,
+                          "The note at the top left when the game starts that tells which buttons "
+                          "open this menu."));
     rows.push_back(Toggle("Menu artwork", s.menu_backdrop,
                           "Shows the game's artwork behind this menu. Off shows the game itself, "
                           "so changes can be seen while the menu is open."));
@@ -993,12 +1226,6 @@ std::vector<Row> CheatsTab() {
           "Once you enter Rage mode, it lasts until the battle ends (the gauge fills as usual).");
     cheat(UcCheats::SuperDamage, "Super damage",
           "Every hit defeats the enemy it lands on, officers included.", true);
-    // dw8port: the officer aura (red / blue flames) on your character.
-    rows.push_back(Choice("Aura", {"Off", "While in Rage", "Always"}, UcCheats::AuraModeSetting(),
-                          "The flame aura some enemy officers have (Lu Bu), on your character: "
-                          "while Rage mode is active, or all the time. Applied live."));
-    rows.push_back(Choice("Aura colour", {"Red", "Blue"}, UcCheats::AuraColourSetting(),
-                          "Red: the enraged officers' aura. Blue: the other aura the game has."));
     static const std::vector<int> factors = {1, 2, 3, 5, 10, 20, 50, 100};
     std::vector<std::string> factor_names;
     for (int f : factors) {
@@ -1194,32 +1421,9 @@ std::vector<Row> HorsesTab() {
     if (!UcCheats::GetMount(kind, m)) {
         Row row = Soon("Mounts", "-", "Load a save first.");
         row.badge = "";
+        rows.push_back(Header("Mount"));
         rows.push_back(std::move(row));
         return rows;
-    }
-    {
-        // dw8port: the horse the player starts on in Story / Musou (normally the officer's own).
-        const int start = UcCheats::StartMount();
-        std::vector<std::string> names{"Officer's own"};
-        for (int k = 0; k < UcCheats::MountCount(); ++k) {
-            names.emplace_back(UcCheats::MountName(k));
-        }
-        static std::atomic<int> start_index{0};
-        start_index = start >= 0 ? start + 1 : 0;
-        Row row = Choice("Starting mount (Story / Musou)", names, start_index,
-                         "The horse you start on in Story and Musou modes, where the game picks "
-                         "one per officer (only Guan Yu and Lu Bu ride Red Hare). Applies from the "
-                         "next battle. Ambition and Free mode use your stable as usual.");
-        row.choose = [names](int i) {
-            UcCheats::SetStartMount(i - 1);
-            std::printf("Menu: \"Starting mount\" -> %s\n", names[i].c_str());
-        };
-        if (start == -2) {
-            row.enabled = false;
-            row.badge = "UNAVAILABLE";
-        }
-        rows.push_back(Header("Story / Musou"));
-        rows.push_back(std::move(row));
     }
     rows.push_back(Header("All horses (kept with your next save)"));
     rows.push_back(Action("Give every horse Red Hare's speed and power",
@@ -1284,6 +1488,12 @@ std::vector<Row> AdvancedTab() {
                           "Renderer optimization and investigation switches, applied live and "
                           "not saved. The defaults are the tested settings.",
                           [] { shown = !shown; }));
+    if (shown || UcSettings::Get().debug_view || UcSettings::Get().hdr_view) {
+        std::vector<Row> all = DisplayTab();
+        for (Row& row : Take(all, {"AA debug view", "HDR test view"})) {
+            rows.push_back(std::move(row));
+        }
+    }
     if (!shown) {
         return rows;
     }
@@ -1455,10 +1665,50 @@ struct Tab {
     const char* name;
     std::vector<Row> (*build)();
 };
+// dw8port: every cheat on one page; the old pages' headings are its drop-downs.
+std::vector<Row> CheatsPage() {
+    std::vector<Row> all, rows;
+    for (auto build : {CheatsTab, AmbitionTab, OfficersTab, HorsesTab}) {
+        for (Row& row : build()) {
+            all.push_back(std::move(row));
+        }
+    }
+    for (size_t i = 0; i < all.size();) {
+        if (all[i].kind != Row::Kind::Header) {
+            rows.push_back(std::move(all[i++]));
+            continue;
+        }
+        const std::string head = all[i++].label;
+        std::string name = head.substr(0, head.find(" ("));
+        // "Horses" and "Officers" are two headings each on the old pages.
+        const auto section = [](const std::string& n) {
+            return n == "Officer" || n == "Every officer"                      ? std::string("Officers")
+                   : n == "All horses" || n == "Mount" ? std::string("Horses")
+                                                                               : n;
+        };
+        std::vector<Row> part;
+        int on = 0;
+        while (i < all.size()) {
+            if (all[i].kind == Row::Kind::Header) {
+                if (section(all[i].label.substr(0, all[i].label.find(" ("))) != section(name)) break;
+                ++i; // the same section goes on
+                continue;
+            }
+            on += all[i].kind == Row::Kind::Toggle && all[i].get_on();
+            part.push_back(std::move(all[i++]));
+        }
+        std::string note = head.size() > name.size() ? head.substr(name.size() + 2) : std::string(); // "(kept with your next save)"
+        if (!note.empty()) note.pop_back(), note[0] = char(std::toupper(static_cast<unsigned char>(note[0]))), note += ".";
+        name = section(name);
+        if (note.empty() && name == "Experience") note = "How fast your officers level up.";
+        AddGroup(rows, Group(name.c_str(), note.c_str(), false, on ? std::to_string(on) + " on" : std::string()), std::move(part));
+    }
+    return rows;
+}
+
 constexpr Tab tabs[] = {
-    {"DISPLAY", DisplayTab},   {"GAME", GameTab},         {"MODS", ModsTab},
-    {"CHEATS", CheatsTab},
-    {"AMBITION", AmbitionTab}, {"OFFICERS", OfficersTab}, {"HORSES", HorsesTab},
+    {"DISPLAY", DisplayPage},   {"GAME", GameTab},         {"MODS", ModsTab},
+    {"CHEATS", CheatsPage},
     {"ADVANCED", AdvancedTab},
 };
 constexpr int TabCount = int(sizeof(tabs) / sizeof(tabs[0]));
@@ -1694,335 +1944,29 @@ void Activate(Row& row, int direction) {
             row.action();
         }
         break;
+    case Row::Kind::Slider: { // a step to the side; Confirm: the game's own value
+        const float to = direction == 0 ? row.mark : row.at + float(direction) * row.step;
+        row.slide(std::clamp(to, row.low, row.high));
+        break;
+    }
+    case Row::Kind::Group: // left closes, right opens, Confirm turns it over
+        row.set_on(direction == 0 ? !row.open : direction > 0);
+        break;
     case Row::Kind::Header:
         break;
     }
+}
+
+/// What the selection is remembered by: a drop-down can have the name of a row inside it.
+std::string RowKey(const Row& row) {
+    return row.kind == Row::Kind::Group ? "[] " + row.label : row.label;
 }
 
 bool Selectable(const Row& row) {
     return row.kind != Row::Kind::Header;
 }
 
-void Menu() {
-    ImGuiIO& io = ImGui::GetIO();
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    const ImVec2 screen = io.DisplaySize;
-    const float s = std::max(screen.y / 1080.0f, 0.6f);
-    auto& settings = UcSettings::Get();
-
-    // dw8port: while the KEYBOARD tab waits for a key, the menu's own keys do nothing.
-    const bool binding_key = runtime_input_capturing() >= 0;
-    auto pressed = [binding_key](std::initializer_list<ImGuiKey> keys, bool repeat = true) {
-        if (binding_key) {
-            return false;
-        }
-        for (ImGuiKey key : keys) {
-            if (ImGui::IsKeyPressed(key, repeat)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    // Preview: the game alone while held.
-    if (ImGui::IsKeyDown(ImGuiKey_GamepadFaceUp) || ImGui::IsKeyDown(ImGuiKey_P)) {
-        const char* text = "PREVIEW  -  release to return to the menu";
-        const float size = 22.0f * s;
-        const ImVec2 t = TextSize(font_bold, size, text);
-        const ImVec2 p(screen.x * 0.5f - t.x * 0.5f, 28.0f * s);
-        dl->AddRectFilled(ImVec2(p.x - 18.0f * s, p.y - 8.0f * s),
-                          ImVec2(p.x + t.x + 18.0f * s, p.y + t.y + 8.0f * s),
-                          Fade(ParchmentTop, 0.9f), 6.0f * s);
-        dl->AddText(font_bold, size, p, Ink, text);
-        return;
-    }
-
-    // Backdrop: the game's own artwork (sce_sys/pic0.dds), covering the screen.
-    if (settings.menu_backdrop && backdrop.set) {
-        const float screen_aspect = screen.x / screen.y;
-        const float image_aspect = float(backdrop.width) / float(backdrop.height);
-        ImVec2 uv0(0.0f, 0.0f), uv1(1.0f, 1.0f);
-        if (screen_aspect > image_aspect) {
-            const float v = image_aspect / screen_aspect;
-            uv0.y = (1.0f - v) * 0.5f;
-            uv1.y = uv0.y + v;
-        } else {
-            const float u = screen_aspect / image_aspect;
-            uv0.x = (1.0f - u) * 0.8f;
-            uv1.x = uv0.x + u;
-        }
-        dl->AddImage(ImTextureRef(ImTextureID(reinterpret_cast<intptr_t>(backdrop.set))), ImVec2(0, 0), screen, uv0, uv1);
-    } else {
-        dl->AddRectFilled(ImVec2(0, 0), screen, IM_COL32(0, 0, 0, 90));
-    }
-
-    // Panel: black lacquer with a crimson edge, gold inner rule and a soft shadow; on the right,
-    // clear of Lu Bu in the game's artwork (dw8port).
-    const float margin = std::round(screen.x * 0.05f);
-    const float panel_w = std::min(800.0f * s, screen.x - 2.0f * margin);
-    const ImVec2 p0(std::round(screen.x - margin - panel_w), std::round(64.0f * s));
-    const ImVec2 p1(p0.x + panel_w, screen.y - 64.0f * s);
-    for (int i = 1; i <= 6; ++i) {
-        const float o = float(i) * 3.0f * s;
-        dl->AddRectFilled(ImVec2(p0.x - o + 6.0f * s, p0.y - o + 10.0f * s),
-                          ImVec2(p1.x + o + 6.0f * s, p1.y + o + 10.0f * s),
-                          IM_COL32(0, 0, 0, 22), 10.0f * s + o);
-    }
-    dl->AddRectFilledMultiColor(p0, p1, ParchmentTop, ParchmentTop, ParchmentBottom, ParchmentBottom);
-    dl->AddRect(p0, p1, PanelEdge, 4.0f * s, 0, 3.0f * s);
-    dl->AddRect(ImVec2(p0.x + 8.0f * s, p0.y + 8.0f * s), ImVec2(p1.x - 8.0f * s, p1.y - 8.0f * s),
-                Fade(Ochre, 0.6f), 2.0f * s, 0, 1.2f * s);
-
-    const float pad = 36.0f * s;
-    const float left = p0.x + pad, right = p1.x - pad;
-
-    // Title.
-    float y = p0.y + 26.0f * s;
-    dl->AddText(font_bold, 54.0f * s, ImVec2(left, y), Ink, "DYNASTY WARRIORS 8");
-    y += 60.0f * s;
-    SpacedText(dl, font_bold, 17.0f * s, ImVec2(left + 3.0f * s, y), Ochre,
-               "XTREME LEGENDS COMPLETE EDITION  -  SETTINGS", 2.5f * s);
-    y += 40.0f * s;
-
-    // Tabs: L1 [DISPLAY GRAPHICS ...] R1.
-    if (pressed({ImGuiKey_GamepadL1, ImGuiKey_Q, ImGuiKey_PageUp}, false)) {
-        current_tab = (current_tab + TabCount - 1) % TabCount;
-    }
-    if (pressed({ImGuiKey_GamepadR1, ImGuiKey_E, ImGuiKey_PageDown, ImGuiKey_Tab}, false)) {
-        current_tab = (current_tab + 1) % TabCount;
-    }
-    const float tab_h = 38.0f * s;
-    const float tab_y = y + tab_h * 0.5f;
-    float x = left + Glyph(dl, ImVec2(left, tab_y), s, Button::TabLeft) + 14.0f * s;
-    // The tabs shrink to fit between the L1 and R1 hints (seven tabs since 2026-10-19).
-    float tab_size = 21.0f * s, tab_spacing = 2.0f * s, tab_pad = 26.0f * s, tab_gap = 4.0f * s;
-    {
-        float width = 0.0f;
-        for (int t = 0; t < TabCount; ++t) {
-            width += TextSize(font_bold, tab_size, tabs[t].name, tab_spacing).x + tab_pad + tab_gap;
-        }
-        const float room = right - x - 60.0f * s; // the R1 hint
-        if (width > room && width > 0.0f) {
-            const float k = room / width;
-            tab_size *= k;
-            tab_spacing *= k;
-            tab_pad *= k;
-            tab_gap *= k;
-        }
-    }
-    for (int t = 0; t < TabCount; ++t) {
-        const ImVec2 ts = TextSize(font_bold, tab_size, tabs[t].name, tab_spacing);
-        const ImRect box(ImVec2(x, y), ImVec2(x + ts.x + tab_pad, y + tab_h));
-        const bool active = t == current_tab;
-        const bool hovered = box.Contains(io.MousePos);
-        if (active) {
-            dl->AddRectFilled(box.Min, box.Max, Leather, tab_h * 0.5f);
-        } else if (hovered) {
-            dl->AddRectFilled(box.Min, box.Max, LeatherHover, tab_h * 0.5f);
-        }
-        SpacedText(dl, font_bold, tab_size, ImVec2(x + tab_pad * 0.5f, tab_y - ts.y * 0.5f),
-                   active ? GoldLight : InkSoft, tabs[t].name, tab_spacing);
-        if (hovered && io.MouseClicked[0]) {
-            current_tab = t;
-        }
-        x = box.Max.x + tab_gap;
-    }
-    Glyph(dl, ImVec2(x + 10.0f * s, tab_y), s, Button::TabRight);
-    y += tab_h + 18.0f * s;
-    dl->AddLine(ImVec2(left, y), ImVec2(right, y), Fade(Ochre, 0.5f), 1.5f * s);
-    y += 10.0f * s;
-
-    // Rows.
-    std::vector<Row> rows = tabs[current_tab].build();
-    int& sel = selected[current_tab];
-    for (size_t i = 0; i < rows.size(); ++i) {
-        if (rows[i].label == selected_label[current_tab]) {
-            sel = int(i);
-            break;
-        }
-    }
-    sel = std::clamp(sel, 0, std::max(int(rows.size()) - 1, 0));
-    if (!rows.empty() && !Selectable(rows[sel])) {
-        sel = std::min(sel + 1, int(rows.size()) - 1);
-    }
-    auto move = [&](int step) {
-        for (int i = sel + step; i >= 0 && i < int(rows.size()); i += step) {
-            if (Selectable(rows[i])) {
-                sel = i;
-                return;
-            }
-        }
-    };
-    if (pressed({ImGuiKey_GamepadDpadUp, ImGuiKey_UpArrow})) {
-        move(-1);
-    }
-    if (pressed({ImGuiKey_GamepadDpadDown, ImGuiKey_DownArrow})) {
-        move(1);
-    }
-
-    const float footer_h = 64.0f * s, help_h = 96.0f * s;
-    const float list_top = y, list_bottom = p1.y - footer_h - help_h;
-    const float row_h = 52.0f * s, header_h = 44.0f * s;
-    // Row positions; scroll keeps the selection in view.
-    std::vector<float> row_y(rows.size());
-    float total = 0.0f;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        row_y[i] = total;
-        total += rows[i].kind == Row::Kind::Header ? header_h : row_h;
-    }
-    float& off = scroll[current_tab];
-    const float view_h = list_bottom - list_top;
-    if (!rows.empty()) {
-        const float sel_top = row_y[sel], sel_bottom = sel_top + row_h;
-        if (sel_top < off) off = sel_top;
-        if (sel_bottom > off + view_h) off = sel_bottom - view_h;
-    }
-    const bool mouse_in_list = io.MousePos.x >= left && io.MousePos.x <= right &&
-                               io.MousePos.y >= list_top && io.MousePos.y <= list_bottom;
-    if (mouse_in_list && io.MouseWheel != 0.0f) {
-        // dw8port: the view follows the selection, so the wheel moves the selection.
-        move(io.MouseWheel > 0.0f ? -1 : 1);
-        const float sel_top_now = row_y[sel];
-        if (sel_top_now < off) off = sel_top_now;
-        if (sel_top_now + row_h > off + view_h) off = sel_top_now + row_h - view_h;
-    }
-    off = std::clamp(off, 0.0f, std::max(total - view_h, 0.0f));
-
-    dl->PushClipRect(ImVec2(p0.x, list_top), ImVec2(p1.x, list_bottom), true);
-    int clicked = -1, clicked_dir = 0;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        Row& row = rows[i];
-        const float top = list_top + row_y[i] - off;
-        if (row.kind == Row::Kind::Header) {
-            const float hy = top + header_h * 0.6f;
-            const float size = 17.0f * s;
-            std::string caps = row.label;
-            for (char& c : caps) c = char(std::toupper(static_cast<unsigned char>(c)));
-            const ImVec2 t = TextSize(font_bold, size, caps.c_str(), 2.0f * s);
-            SpacedText(dl, font_bold, size, ImVec2(left + 4.0f * s, hy - t.y * 0.5f), Ochre,
-                       caps.c_str(), 2.0f * s);
-            dl->AddLine(ImVec2(left + t.x + 18.0f * s, hy), ImVec2(right, hy), Fade(Ochre, 0.4f), 1.0f * s);
-            continue;
-        }
-        if (top + row_h < list_top || top > list_bottom) {
-            continue;
-        }
-        const ImRect box(ImVec2(left - 12.0f * s, top + 3.0f * s), ImVec2(right + 12.0f * s, top + row_h - 3.0f * s));
-        const bool hovered = box.Contains(io.MousePos) && mouse_in_list;
-        if (hovered && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f || io.MouseClicked[0])) {
-            sel = int(i);
-        }
-        const bool is_sel = int(i) == sel;
-        const float alpha = row.enabled ? 1.0f : 0.45f;
-        if (is_sel) {
-            dl->AddRectFilledMultiColor(box.Min, box.Max, Leather, LeatherFade, LeatherFade, Leather);
-            dl->AddRectFilled(box.Min, ImVec2(box.Min.x + 5.0f * s, box.Max.y), Gold);
-        }
-        const float cy = top + row_h * 0.5f;
-        const float label_size = 27.0f * s;
-        const ImVec2 lt = TextSize(font_medium, label_size, row.label.c_str());
-        dl->AddText(font_medium, label_size, ImVec2(left + 8.0f * s, cy - lt.y * 0.52f),
-                    Fade(is_sel ? Cream : Ink, alpha), row.label.c_str());
-        if (!row.badge.empty()) {
-            const float bs = 14.0f * s;
-            const ImVec2 bt = TextSize(font_bold, bs, row.badge.c_str(), 1.5f * s);
-            const ImVec2 b0(left + 8.0f * s + lt.x + 12.0f * s, cy - bt.y * 0.5f - 3.0f * s);
-            const ImVec2 b1(b0.x + bt.x + 12.0f * s, cy + bt.y * 0.5f + 3.0f * s);
-            dl->AddRect(b0, b1, is_sel ? GoldLight : Ochre, 3.0f * s, 0, 1.2f * s);
-            SpacedText(dl, font_bold, bs, ImVec2(b0.x + 6.0f * s, cy - bt.y * 0.5f),
-                       is_sel ? GoldLight : Ochre, row.badge.c_str(), 1.5f * s);
-        }
-        const ImVec2 rc(right, cy);
-        switch (row.kind) {
-        case Row::Kind::Toggle:
-            DrawToggle(dl, rc, s, row.get_on(), is_sel, alpha);
-            if (hovered && io.MouseClicked[0]) clicked = int(i);
-            break;
-        case Row::Kind::Choice: {
-            const bool can_left = row.enabled && NextAllowed(row, row.index, -1) >= 0;
-            const bool can_right = row.enabled && NextAllowed(row, row.index, 1) >= 0;
-            const auto [hit_left, hit_right] = DrawChoice(dl, rc, s, row.options[row.index], can_left,
-                                                          can_right, is_sel, alpha);
-            if (hovered && io.MouseClicked[0]) {
-                clicked = int(i);
-                clicked_dir = hit_left.Contains(io.MousePos) ? -1 : 1;
-            }
-            break;
-        }
-        case Row::Kind::Action: {
-            const float size = 20.0f * s;
-            const char* go = row.value.empty() ? "SELECT" : row.value.c_str();
-            const ImVec2 t = TextSize(font_bold, size, go, 2.0f * s);
-            SpacedText(dl, font_bold, size, ImVec2(right - t.x, cy - t.y * 0.5f),
-                       is_sel ? GoldLight : Ochre, go, 2.0f * s);
-            if (hovered && io.MouseClicked[0]) clicked = int(i);
-            break;
-        }
-        case Row::Kind::Header:
-            break;
-        }
-    }
-    dl->PopClipRect();
-    if (total > view_h) { // scroll bar
-        const float bar_x = p1.x - 18.0f * s;
-        const float h = view_h * view_h / total;
-        const float t = list_top + (view_h - h) * (off / std::max(total - view_h, 1.0f));
-        dl->AddRectFilled(ImVec2(bar_x, list_top), ImVec2(bar_x + 4.0f * s, list_bottom),
-                          Track, 2.0f * s);
-        dl->AddRectFilled(ImVec2(bar_x, t), ImVec2(bar_x + 4.0f * s, t + h), Fade(Ochre, 0.8f), 2.0f * s);
-    }
-
-    // Input on the selected row.
-    if (!rows.empty()) {
-        Row& row = rows[sel];
-        if (pressed({ImGuiKey_GamepadFaceDown, ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space}, false)) {
-            Activate(row, 0);
-        } else if (pressed({ImGuiKey_GamepadDpadLeft, ImGuiKey_LeftArrow})) {
-            if (row.kind == Row::Kind::Toggle) {
-                if (row.enabled && row.get_on()) row.set_on(false);
-            } else {
-                Activate(row, -1);
-            }
-        } else if (pressed({ImGuiKey_GamepadDpadRight, ImGuiKey_RightArrow})) {
-            if (row.kind == Row::Kind::Toggle) {
-                if (row.enabled && !row.get_on()) row.set_on(true);
-            } else {
-                Activate(row, 1);
-            }
-        }
-    }
-    if (clicked >= 0 && !binding_key) {
-        Activate(rows[clicked], clicked_dir);
-    }
-    if (!rows.empty()) {
-        selected_label[current_tab] = rows[sel].label;
-    }
-
-    // Help for the selected row.
-    const float help_top = list_bottom + 8.0f * s;
-    dl->AddLine(ImVec2(left, help_top), ImVec2(right, help_top), Fade(Ochre, 0.5f), 1.5f * s);
-    if (!rows.empty() && !rows[sel].help.empty()) {
-        dl->AddText(font_medium, 22.0f * s, ImVec2(left, help_top + 14.0f * s), InkSoft,
-                    rows[sel].help.c_str(), nullptr, right - left);
-    }
-
-    // Footer: glyph hints and the save note.
-    const float fy = p1.y - footer_h * 0.5f - 6.0f * s;
-    dl->AddLine(ImVec2(left, p1.y - footer_h - 4.0f * s), ImVec2(right, p1.y - footer_h - 4.0f * s),
-                Fade(Ochre, 0.5f), 1.0f * s);
-    x = left;
-    x += Hint(dl, ImVec2(x, fy), s, Button::Confirm, "Change") + 22.0f * s;
-    x += Hint(dl, ImVec2(x, fy), s, Button::Back, "Close") + 22.0f * s;
-    Hint(dl, ImVec2(x, fy), s, Button::Preview, "Preview");
-    const char* saved = "Saved automatically";
-    const float ss = 19.0f * s;
-    const ImVec2 st = TextSize(font_medium, ss, saved);
-    dl->AddText(font_medium, ss, ImVec2(right - st.x, fy - st.y * 0.5f), Ochre, saved);
-
-    if (pressed({ImGuiKey_GamepadFaceRight}, false)) {
-        SetOpen(false);
-    }
-}
+#include "ucport_menu_dw8.inc" // dw8port: Menu() and DrawBanner() in the look of the game's menus
 
 // ---- dw8port: the GRAPHICS page. The game opens its own page for that entry (title banner,
 // header, translucent panel over the live game, button prompts: tools/dw8_native_menu.py); only
@@ -2135,10 +2079,12 @@ void NativePage(bool interactive) {
                           [] {
                               auto& v = UcSettings::Get();
                               v.output_res = 0;   // 1920x1080
-                              v.frame_rate = 0;   // 60
+                              v.frame_rate = UcSettings::FrameRate60;
                               v.vrr = false;
                               v.frame_pacing = 0; // locked
+                              v.frame_gen = UcSettings::FrameGenOff;
                               v.aa_mode = UcSettings::AaOff;
+                              v.preset = UcSettings::NativeAA;
                               v.taa_mode = UcSettings::TaaClassic;
                               v.anisotropy = 0;   // the game's own
                               v.hd_textures = false;
@@ -2402,15 +2348,28 @@ void TextEntryBox() {
 void FpsCounter() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     const float pad = 12.0f * base_scale;
-    ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - pad,
+    // Top right; at the left while the menu's bar is open there.
+    const bool at_left = menu_open;
+    ImGui::SetNextWindowPos(ImVec2(at_left ? viewport->WorkPos.x + pad : viewport->WorkPos.x + viewport->WorkSize.x - pad,
                                    viewport->WorkPos.y + pad),
-                            ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+                            ImGuiCond_Always, ImVec2(at_left ? 0.0f : 1.0f, 0.0f));
     ImGui::SetNextWindowBgAlpha(0.5f);
     ImGui::Begin("##fps", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
                      ImGuiWindowFlags_NoFocusOnAppearing);
     const auto& s = UcSettings::Get();
+    // dw8port: with frame generation running, the game's own rate and the rate shown.
+    const bool generating =
+        game_ms_avg > 0.0f && std::chrono::steady_clock::now() - last_generated_present <
+                                  std::chrono::milliseconds(500);
+    if (generating) {
+        ImGui::Text("%.0f FPS game  %.0f FPS shown (frame generation)  %.1f ms",
+                    1000.0f / game_ms_avg, frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f,
+                    game_ms_avg);
+        ImGui::End();
+        return;
+    }
     ImGui::Text("%.0f FPS  %.1f ms  %s", frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f,
                 frame_ms_avg,
                 s.upscaler == UcSettings::UpscalerFsr3   ? "FSR 3.1"
@@ -2461,6 +2420,18 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     font_bold = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(uc_font_bold_ttf),
                                                int(uc_font_bold_ttf_end - uc_font_bold_ttf), 24.0f,
                                                &font_config);
+#ifdef _WIN32
+    // dw8port: the menu's serif, from the player's Windows (never shipped); optional.
+    {
+        char windows[MAX_PATH] = {};
+        if (GetWindowsDirectoryA(windows, MAX_PATH) != 0) {
+            const std::string path = std::string(windows) + "\\Fonts\\timesbd.ttf";
+            if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                font_serif = io.Fonts->AddFontFromFileTTF(path.c_str(), 24.0f);
+            }
+        }
+    }
+#endif
     io.FontDefault = font_text;
 
     const vk::Instance vk_instance = instance.GetInstance();
@@ -2496,7 +2467,7 @@ void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) 
     }
     LoadBackdrop(instance);
     initialized = true;
-    std::printf("Overlay: menu ready (Insert or L3+R3)\n");
+    std::printf("Overlay: menu ready (F10, Insert or L3+R3)\n");
 }
 
 void UpdateTextInput(SDL_Window* window) {
@@ -2530,10 +2501,10 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
-        if (down && !event.key.repeat &&
-            (event.key.key == SDLK_INSERT || (is_open && event.key.key == SDLK_ESCAPE))) {
+        const bool menu_key = event.key.key == SDLK_INSERT || event.key.key == SDLK_F10;
+        if (down && !event.key.repeat && (menu_key || (is_open && event.key.key == SDLK_ESCAPE))) {
             last_device = Device::Keyboard;
-            SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
+            SetOpen(menu_key ? !is_open : false);
             return true;
         }
         if (!is_open) {
@@ -2641,7 +2612,7 @@ bool HandleEvent(const SDL_Event& event) {
 }
 
 bool Visible() {
-    return initialized && (menu_open || text_entry_active || UcSettings::Get().show_fps ||
+    return initialized && (menu_open || banner_from != std::chrono::steady_clock::time_point{} || text_entry_active || UcSettings::Get().show_fps ||
                            (native_closing_until.load() > 0.0) ||
                            UcExtras::ToastVisible());
 }
@@ -2691,8 +2662,40 @@ void UpdateGameGlyphs() {
     SetGlyphSet(set);
 }
 
-void NotePresent() {
+void NotePresent(bool generated) {
     const auto now = std::chrono::steady_clock::now();
+    if (generated) {
+        // dw8port: a generated frame: the readout's interval only; the per-frame work below
+        // (cheats, native menu, pacing data) stays once per game frame.
+        last_generated_present = now;
+        const float ms = std::chrono::duration<float, std::milli>(now - last_present).count();
+        last_present = now;
+        last_present_ms = ms;
+        if (ms > 0.0f && ms < 1000.0f) {
+            frame_ms_avg = frame_ms_avg == 0.0f ? ms : frame_ms_avg * 0.95f + ms * 0.05f;
+        }
+        return;
+    }
+    {
+        const float ms = std::chrono::duration<float, std::milli>(now - last_game_present).count();
+        last_game_present = now;
+        if (ms > 0.0f && ms < 1000.0f) {
+            game_ms_avg = game_ms_avg == 0.0f ? ms : game_ms_avg * 0.95f + ms * 0.05f;
+        }
+    }
+    if (!banner_done && initialized) {
+        // dw8port: the banner that names the menu's keys, a moment after the first picture.
+        if (banner_from == std::chrono::steady_clock::time_point{}) {
+            if (UcSettings::Get().menu_banner) {
+                banner_from = now + std::chrono::milliseconds(1200);
+            } else {
+                banner_done = true;
+            }
+        } else if (now - banner_from > std::chrono::seconds(10)) {
+            banner_from = {};
+            banner_done = true;
+        }
+    }
     UpdateGameGlyphs();
     {
         // dw8port: HD textures on/off (menu), and off while UC_HD_TOGGLE_FILE exists (A/B shots).
@@ -2714,9 +2717,12 @@ void NotePresent() {
     UcNativeMenu::Tick(); // dw8port: the game's own entries (Options > GRAPHICS, QUIT GAME)
     if (float* fov = FovScale()) {
         // dw8port (ultrawide agent): a narrower output than 16:9 keeps the horizontal view.
-        *fov = float(UcSettings::Get().fov.load(std::memory_order_relaxed)) / 100.0f * UcAspect::FovFactor();
+        // Cutscenes keep the game's own field of view (ucport_cutscene.h).
+        const float menu = float(UcSettings::Get().fov.load(std::memory_order_relaxed)) / 100.0f;
+        *fov = UcCutscene::Fov(menu) * UcAspect::FovFactor();
     }
     UpdatePacing();
+    UcFpsProbe::Tick(); // dw8port (fps_audit): DW8_FPS_PROBE=1 logs the logic rates once a second
     UcSettings::SyncAntiAliasing();
     const float ms = std::chrono::duration<float, std::milli>(now - last_present).count();
     last_present = now;
@@ -2780,15 +2786,18 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         } else {
             native_closing_until = 0.0;
         }
-        // Changes are saved as they are made (the game may be closed with the menu open).
-        if (dirty && now - last_save > std::chrono::milliseconds(500)) {
-            dirty = false;
-            last_save = now;
-            UcSettings::Save();
-        }
     }
-    if (UcSettings::Get().show_fps && !menu_open) {
+    // Changes are saved as they are made (the game may be closed with the menu open).
+    if (menu_open && dirty && now - last_save > std::chrono::milliseconds(500)) {
+        dirty = false;
+        last_save = now;
+        UcSettings::Save();
+    }
+    if (UcSettings::Get().show_fps && !(menu_open && native_page)) {
         FpsCounter();
+    }
+    if (!menu_open && banner_from != std::chrono::steady_clock::time_point{}) {
+        DrawBanner(std::chrono::duration<float>(now - banner_from).count());
     }
     if (text_entry_active) {
         TextEntryBox();

@@ -58,11 +58,22 @@ private:
     const u32* m_end{};
 };
 
+/// ucport: from dw8xl-pc-port 7f63c1e (GitHub #32 there): words this thread decoded that were no
+/// instruction, read as s_endpgm while the shader memory guard is on (vk_gpu_submit.h); else
+/// such a word stops the game. Callers compare it before and after decoding to tell a parse
+/// that read memory holding no code from a real one.
+u32& IllegalInstructionCount();
+
+/// ucport: decodes all of `code` and returns whether a word in it was no instruction (shader
+/// memory guard on; always false with it off).
+bool HoldsIllegalWords(const u32* code, size_t num_words);
+
 class GcnDecodeContext {
 public:
     GcnInst decodeInstruction(GcnCodeSlice& code);
 
 private:
+    GcnInst substituteEndProgram(u32 token, const GcnCodeSlice& code);
     uint32_t getEncodingLength(InstEncoding encoding);
     uint32_t getOpMapOffset(InstEncoding encoding);
     uint32_t mapEncodingOp(InstEncoding encoding, Opcode opcode);

@@ -220,6 +220,13 @@ bool ComputePipeline::SerializationSupport::Deserialize(Serialization::Archive& 
 }
 
 bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
+    // dw8port: a load that failed halfway (a motion vertex shader is never reused) left its stages
+    // here, and the next pipeline without a pixel shader was built with the failed one's: the
+    // strand hair's setup draw stopped writing and tails stretched across the screen.
+    sel.infos.fill(nullptr);
+    sel.modules.fill(nullptr);
+    sel.fetch_shader.reset();
+
     compute_key.Deserialize(ar);
 
     ComputePipeline::SerializationSupport sdata{};
@@ -296,6 +303,13 @@ bool GraphicsPipeline::SerializationSupport::Deserialize(Serialization::Archive&
 }
 
 bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
+    // dw8port: a load that failed halfway (a motion vertex shader is never reused) left its stages
+    // here, and the next pipeline without a pixel shader was built with the failed one's: the
+    // strand hair's setup draw stopped writing and tails stretched across the screen.
+    sel.infos.fill(nullptr);
+    sel.modules.fill(nullptr);
+    sel.fetch_shader.reset();
+
     sel.graphics_key.Deserialize(ar);
 
     GraphicsPipeline::SerializationSupport sdata{};

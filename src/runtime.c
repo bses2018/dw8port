@@ -267,7 +267,7 @@ uintptr_t runtime_resolve(const char *name, int is_data) {
     if (save) return save;
     uintptr_t file = runtime_file_resolve(name);
     if (file) return file;
-    return ucgpu_resolve(name);
+    return runtime_hangwatch_wrap(name, ucgpu_resolve(name)); /* the same address unless UC_HANG_WATCH=1 */
 }
 static const struct { const char *nid, *symbol; } import_names[]={
 #include "import_names.inc"

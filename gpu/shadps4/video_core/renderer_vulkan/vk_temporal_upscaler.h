@@ -59,7 +59,9 @@ public:
 
     /// A full-screen pass into the scene color: after a snapshot, the reactive mask is taken
     /// before it (the fog composite rewrites every pixel).
-    void OnSceneComposite();
+    void OnSceneComposite(u32 indices);
+    /// dw8port: TAA with its effects mask (every blended draw counts, quads too).
+    [[nodiscard]] bool TaaEffects() const;
 
     /// Before a compute dispatch: the post-processing combine shader triggers the upscale.
     void OnDispatch(u64 cs_hash);
@@ -68,10 +70,16 @@ public:
     void SetFrameGenerator(FrameGenerator* generator) noexcept {
         frame_generator = generator;
     }
+    [[nodiscard]] FrameGenerator* GetFrameGenerator() const noexcept {
+        return frame_generator;
+    }
     /// ucport: UC_HUDLESS_PS=<pixel shader hash>: the draw that writes the game's finished
     /// picture into the display buffer before the UI (Uncharted). After it, frame generation
     /// copies that target: the frame without UI.
-    void OnDrawRecorded(u64 ps_hash, VideoCore::ImageId color);
+    void OnDrawRecorded(u64 ps_hash, u64 vs_hash, VideoCore::ImageId color);
+    /// dw8port: whether this draw is the game's composite pass (the finished scene into the display
+    /// buffer, before the HUD), in any of its variants.
+    bool IsComposite(u64 ps_hash, u64 vs_hash, VideoCore::ImageId color);
 
     /// Start of a frame in the command stream (display pass).
     bool OnFrameStart();
@@ -192,6 +200,9 @@ private:
     [[nodiscard]] bool ReducedScene(const VideoCore::Image& color) const;
     /// Available and switched on (menu setting, toggle 1 << 24).
     [[nodiscard]] bool Active() const;
+    /// dw8port: the method this frame uses. The menu changes the setting at any moment; reading it
+    /// again within a frame prepared one method and ran another ("dispatch failed").
+    [[nodiscard]] int FrameUpscaler() const noexcept;
     [[nodiscard]] bool ReactiveOn() const;
     /// dw8port: the strand hair mask is produced (hair_aa with the mask pipelines of this
     /// session): TAA reactivity, FSR 3.1 transparency mask, DLSS bias mask.
@@ -236,6 +247,13 @@ private:
     int applied_upscaler = -1;
     bool dispatched_last_frame = false;
     bool last_active = false, last_jitter = false;
+    /// dw8port: the scene is drawn below the output size only while the upscale runs: after
+    /// ReduceAfter frames in a row, until two in a row did not (no camera: split screen; a failed
+    /// upscaler). Otherwise the small scene would reach the screen by a plain copy.
+    static constexpr u32 ReduceAfter = 30;
+    void NoteUpscale(bool ran);
+    bool may_reduce = false;
+    u32 upscaled_frames = 0, missed_frames = 0, collect_frames = 0;
 
 
     bool enabled = false;
@@ -256,6 +274,7 @@ private:
     u32 preset_file_frames = 0; ///< UC_PRESET_FILE polling
     int applied_output = -1;
     bool snapshot_taken = false;
+    u32 blended_draws = 0; ///< dw8port: since the snapshot
     bool opaque_valid = false;
     bool mask_ready = false;
     std::array<float, 2> jitter{};

@@ -8,6 +8,7 @@
 #include "common/assert.h"
 #include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
+#include "video_core/renderer_vulkan/vk_gpu_submit.h"
 
 namespace Shader::Gcn {
 
@@ -91,6 +92,8 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
     }
 
     FetchShaderData data{};
+    const u32 illegal_before = IllegalInstructionCount();
+    const bool guard = UcGpuSubmit::ShaderGuard();
     GcnCodeSlice code_slice(code, code + std::numeric_limits<u32>::max());
     GcnDecodeContext decoder;
 
@@ -107,6 +110,10 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
 
         if (inst.opcode == Opcode::S_SETPC_B64) {
             break;
+        }
+        if (guard && inst.opcode == Opcode::S_ENDPGM &&
+            IllegalInstructionCount() != illegal_before) {
+            break; // ucport: no fetch shader code there (see decodeInstruction)
         }
 
         if (inst.inst_class == InstClass::ScalarMemRd) {
@@ -147,6 +154,19 @@ std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {
         }
     }
 
+    // ucport: from dw8xl-pc-port 7f63c1e (GitHub #32 there). The game builds fetch shaders in its
+    // own memory pools and may rewrite one while draws that use it are still queued. A parse that
+    // read words that are no instruction (only with the shader memory guard; else the decoder
+    // stopped the game) gets the last good parse of that address, the cache entry the copy check
+    // above refused; with none it goes on without those inputs and is not cached (the caller's
+    // compile sees the count and skips the draw).
+    if (IllegalInstructionCount() != illegal_before) {
+        if (const auto it = cache.find(code); it != cache.end()) {
+            IllegalInstructionCount() = illegal_before;
+            return it->second.data;
+        }
+        return data;
+    }
     if (cache.size() >= 4096) {
         cache.clear();
     }

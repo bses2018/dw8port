@@ -45,7 +45,8 @@ void Open();
 /// dw8port: the same, as the page drawn like the game's own option pages (Options > GRAPHICS).
 void OpenNativePage();
 /// Every presented frame (FPS readout; UC_FPS_LOG=1 prints the rate every 5 seconds).
-void NotePresent();
+/// dw8port: `generated`: a frame made by frame generation, not one of the game's: only counted.
+void NotePresent(bool generated = false);
 
 /// Window thread: the game's text dialog (sceImeDialog). Shown as a box on screen until
 /// `active` is false; typing goes to the window (sdl_window), the box only displays it.

@@ -13,8 +13,10 @@
 #define VK_USE_PLATFORM_XLIB_KHR
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 #include <vector>
 #include <fmt/ranges.h>
@@ -24,6 +26,8 @@
 #include "common/path_util.h"
 #include "core/emulator_settings.h"
 #include "sdl_window.h"
+#include "ucport_host.h"
+#include "ucport_hdr.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 
@@ -32,6 +36,9 @@
 #endif
 
 namespace Vulkan {
+
+/// ucport: VK_KHR_get_surface_capabilities2 made it into the instance (UC_NO_EXCLUSIVE_FULLSCREEN).
+static bool g_surface_capabilities2 = false;
 
 static const char* const VALIDATION_LAYER_NAME = "VK_LAYER_KHRONOS_validation";
 static const char* const CRASH_DIAGNOSTIC_LAYER_NAME = "VK_LAYER_LUNARG_crash_diagnostic";
@@ -224,8 +231,16 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
     if (window_type != Frontend::WindowSystemType::Headless) {
         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     }
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+    // ucport: needed by the device's VK_EXT_full_screen_exclusive (UC_NO_EXCLUSIVE_FULLSCREEN,
+    // from dw8xl-pc-port de41c12).
+    if (window_type == Frontend::WindowSystemType::Windows && UcHost::NoExclusiveFullscreen()) {
+        extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    }
+#endif
 
-    if (EmulatorSettings.IsHdrAllowed()) {
+    // dw8port: also for the port's own HDR output (ucport_hdr.h), when its setting is on.
+    if (EmulatorSettings.IsHdrAllowed() || UcHdr::Wanted()) {
         extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     }
 
@@ -247,7 +262,31 @@ std::vector<const char*> GetInstanceExtensions(Frontend::WindowSystemType window
         return false;
     });
 
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+    g_surface_capabilities2 = std::ranges::any_of(extensions, [](const char* extension) {
+        return std::strcmp(extension, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0;
+    });
+#endif
     return extensions;
+}
+
+const char* FullScreenExclusiveExtension() {
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+    return g_surface_capabilities2 ? VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+const void* FullScreenExclusiveOff() {
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+    static const vk::SurfaceFullScreenExclusiveInfoEXT info = {
+        .fullScreenExclusive = vk::FullScreenExclusiveEXT::eDisallowed,
+    };
+    return &info;
+#else
+    return nullptr;
+#endif
 }
 
 std::vector<const char*> GetInstanceLayers(bool enable_validation, bool enable_crash_diagnostic) {

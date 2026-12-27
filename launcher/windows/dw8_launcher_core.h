@@ -103,6 +103,7 @@ struct Paths {
     fs::path Mods() const { return User() / L"mods"; }
     fs::path ModsConfig() const { return User() / L"mods.json"; }
     fs::path ModsBuild() const { return data / L"out" / L"linkdata_mods"; }
+    fs::path Dlc() const { return User() / L"dlc"; }  // imported outfits (tools/dw8_dlc.py)
     fs::path SaveData() const { return User() / L"savedata"; }
     // The layout of src/runtime_savebackup.c and tools/dw8_save_backup.py (extras agent).
     fs::path SaveBackups() const { return User() / L"savedata_backups"; }
@@ -134,6 +135,9 @@ fs::path FindDllDir(const Paths& paths, const std::string& configured);
 // ---- launcher settings (launcher.ini) --------------------------------------------------------
 struct LauncherSettings {
     std::string game_dir, python, dll_dir, extra_env;
+    std::string steam_dir;          // the Steam game the DLC outfits come from (empty: found by itself)
+    bool dlc = true;                // DW8_DLC_DIR: use the imported outfits
+    std::string weapon_affinity = "normal";  // normal | neutral | flinch (tools/dw8_patches.py affinity=)
     std::string physics120 = "0";   // DW8_PHYSICS120: 0 | 1 | hz
     bool shader_prebuild = true;    // UC_SHADER_RECIPE (boot.sh: on when shaders/recipe.zip exists)
     bool frame_stats = true;        // UC_FRAME_STATS=1 (boot.sh sets it)

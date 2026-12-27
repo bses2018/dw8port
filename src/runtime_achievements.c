@@ -1,4 +1,4 @@
-/* dw8port: the game's PS4 trophies as the port's achievements (work/agents/extras.md).
+/* dw8port: the game's PS4 trophies as the port's achievements.
  *
  * When the game unlocks a trophy (sceNpTrophyUnlockTrophy, runtime_services.c) it is recorded in
  * <user>/achievements.json, the list the launcher's Achievements page reads: one object per line,

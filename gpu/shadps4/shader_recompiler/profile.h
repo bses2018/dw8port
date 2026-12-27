@@ -54,6 +54,12 @@ struct Profile {
     bool needs_unorm_fixup{};
     bool needs_clip_distance_emulation{};
     bool supports_shader_stencil_export{};
+    /// ucport: from dw8xl-pc-port daa76bf (#19): UC_FRAGCOORD_DITHER=1 lets fract() dither/parity
+    /// maths on FragCoord use the raw raster coordinate (FragCoordDitherPass). Off by default.
+    /// Part of the profile, so the cache follows it. It sits in what was the struct's last
+    /// padding byte (sizeof stays 64, checked in fragcoord_dither_pass.cpp): existing caches
+    /// hold 0 there and still match with it off.
+    bool fragcoord_dither_raw{};
 
     bool operator==(const Profile&) const = default;
 };

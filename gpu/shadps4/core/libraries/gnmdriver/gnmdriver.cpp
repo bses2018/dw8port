@@ -24,6 +24,7 @@
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "ucport_frame_timeline.h"
 
 extern Frontend::WindowSDL* g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;
@@ -87,6 +88,7 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 
 static void WaitGpuIdle() {
     HLE_TRACE;
+    UcTimeline::Timed blocked{UcTimeline::SubmitBlocked}; // UC_DRAW_PROFILE
     std::unique_lock lock{m_wait_idle};
     cv_lock.wait(lock, [] { return submission_lock == 0; });
 }
@@ -2295,6 +2297,8 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
 
     auto* cmdbuf = dcb_gpu_addrs[count - 1];
     const auto size_dw = dcb_sizes_in_bytes[count - 1] / 4;
+    UcTimeline::Mark(UcTimeline::SubmitEnter); // UC_DRAW_PROFILE
+    UcTimeline::Timed submit_call{UcTimeline::SubmitCalls};
 
     // ucport (from Supermedo's uncharted_pc 0.3.1): the guest may run one frame ahead of the
     // GPU side, as on PS4, where its GPU keeps up. A GPU side that falls behind (shaders
@@ -2363,6 +2367,8 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
         }
     }
 
+    UcTimeline::Mark(UcTimeline::SubmitEnter); // UC_DRAW_PROFILE
+    UcTimeline::Timed submit_call{UcTimeline::SubmitCalls};
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
 
@@ -2380,6 +2386,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[
 s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
+    UcTimeline::Timed submit_call{UcTimeline::SubmitCalls}; // UC_DRAW_PROFILE
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
     if (!liverpool->IsGpuIdle()) {
@@ -2389,6 +2396,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     send_init_packet = true;
     ++frames_submitted;
     DebugState.IncGnmFrameNum();
+    UcTimeline::Mark(UcTimeline::SubmitDone);
     return ORBIS_OK;
 }
 

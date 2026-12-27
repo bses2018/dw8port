@@ -145,6 +145,15 @@ static GuestThread *find_thread(void *handle) {
     pthread_mutex_unlock(&lock);
     return found;
 }
+/* Whether a guest thread's entry function has returned (or it called pthread_exit); 0 for a
+ * handle that is not a thread. For the job-queue rescue (runtime_jobqueue.c). */
+int runtime_thread_finished(void *handle) {
+    int finished=0;
+    pthread_mutex_lock(&lock);
+    for (GuestThread *t=threads;t;t=t->next) if (t==handle) { finished=t->finished; break; }
+    pthread_mutex_unlock(&lock);
+    return finished;
+}
 static ThreadAttr *find_attr(ThreadAttr **slot) {
     if (!slot || !*slot) return NULL;
     ThreadAttr *found=NULL;
@@ -440,7 +449,11 @@ uintptr_t runtime_thread_resolve(const char *name) {
         {"FJrT5LuUBAU#I#J",thread_exit},
     };
     for (size_t i=0;i<sizeof(table)/sizeof(*table);++i)
-        if (!strcmp(name,table[i].nid)) return (uintptr_t)table[i].fn;
+        if (!strcmp(name,table[i].nid)) {
+            /* scePthreadYield: the job-queue rescue watches two of its callers (runtime_jobqueue.c). */
+            uintptr_t hook=table[i].fn==(void *)thread_yield ? runtime_jobqueue_yield_hook() : 0;
+            return hook ? hook : (uintptr_t)table[i].fn;
+        }
     return 0;
 }
 void runtime_thread_report(void) {

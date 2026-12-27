@@ -180,6 +180,9 @@ TemporalUpscaler::TemporalUpscaler(const Instance& instance_, Scheduler& schedul
     if (const char* hash = std::getenv("UC_UPSCALE_BEFORE_CS")) {
         trigger_hash = std::strtoull(hash, nullptr, 16);
     }
+    // dw8port: the game's composite pass (ps 479d972ec0dcacc6, low half) draws the finished
+    // scene into the display buffer; the HUD comes after it. UC_HUDLESS_PS=0: no such copy.
+    hudless_hash = 0xc0dcacc6u;
     if (const char* hash = std::getenv("UC_HUDLESS_PS")) {
         hudless_hash = u32(std::strtoull(hash, nullptr, 16));
     }
@@ -241,13 +244,17 @@ TemporalUpscaler::~TemporalUpscaler() {
     }
 }
 
+int TemporalUpscaler::FrameUpscaler() const noexcept {
+    return applied_upscaler >= 0 ? applied_upscaler : UcSettings::Get().upscaler.load();
+}
+
 bool TemporalUpscaler::Active() const {
     // Toggle 1 << 24 switches it off at run time (A/B); history restarts after.
     return enabled && !failed &&
-           (UcSettings::Get().upscaler == UcSettings::UpscalerFsr3 ||
-            UcSettings::IsFsr4(UcSettings::Get().upscaler) ||
-            UcSettings::Get().upscaler == UcSettings::UpscalerTaa ||
-            UcSettings::Get().upscaler == UcSettings::UpscalerDlss) &&
+           UcSettings::Get().upscaler != UcSettings::UpscalerOff && // off at once (no frame start)
+           (FrameUpscaler() == UcSettings::UpscalerFsr3 || UcSettings::IsFsr4(FrameUpscaler()) ||
+            FrameUpscaler() == UcSettings::UpscalerTaa ||
+            FrameUpscaler() == UcSettings::UpscalerDlss) &&
            !UcToggle::Disabled(1u << 24);
 }
 
@@ -286,11 +293,25 @@ void TemporalUpscaler::EnsureHairImage(u32 w, u32 h) {
 
 bool TemporalUpscaler::ReactiveOn() const {
     // FSR 4 takes no reactive mask: the opaque snapshot and the mask pass would be wasted.
-    return UcSettings::Get().reactive && !UcToggle::Disabled(1u << 27) && !UseFsr4() && !UseDlss() &&
-           UcSettings::Get().upscaler != UcSettings::UpscalerTaa;
+    // dw8port: TAA always uses it: DW8's weapon effects have no motion or depth, and history
+    // smeared or broke them up. Live A/B: UC_TOGGLE_FILE bit 27.
+    if (FrameUpscaler() == UcSettings::UpscalerTaa) {
+        return !UcToggle::Disabled(1u << 27);
+    }
+    return UcSettings::Get().reactive && !UcToggle::Disabled(1u << 27) && !UseFsr4() && !UseDlss();
+}
+
+bool TemporalUpscaler::TaaEffects() const {
+    return FrameUpscaler() == UcSettings::UpscalerTaa && ReactiveOn();
 }
 
 void TemporalUpscaler::OnSceneColor(VideoCore::ImageId color) {
+    // dw8port: DW8 blends into its light buffers (full-size, with the scene depth) before the scene
+    // itself: a snapshot of another image must not be compared with this one.
+    if (color != scene_color && FrameUpscaler() == UcSettings::UpscalerTaa) {
+        snapshot_taken = opaque_valid = false;
+        blended_draws = 0;
+    }
     scene_color = color;
 }
 
@@ -311,6 +332,16 @@ bool TemporalUpscaler::ReducedScene(const VideoCore::Image& color) const {
 
 bool TemporalUpscaler::RasterScaling() const {
     return !scaled_session && scene_targets.Reduced() && !done_this_frame;
+}
+
+void TemporalUpscaler::NoteUpscale(bool ran) {
+    upscaled_frames = ran ? std::min(upscaled_frames + 1, ReduceAfter) : 0;
+    missed_frames = ran ? 0 : std::min(missed_frames + 1, 2u);
+    if (upscaled_frames == ReduceAfter) {
+        may_reduce = true;
+    } else if (missed_frames == 2) {
+        may_reduce = false;
+    }
 }
 
 void TemporalUpscaler::PollPresetFile() {
@@ -349,10 +380,16 @@ bool TemporalUpscaler::OnFrameStart() {
     // The guest's startup resolution patch remains in effect until restart. Keep the FSR
     // model at the applied preset while the menu saves the requested one for run.sh.
     const int preset = UcSettings::RenderPreset();
-    if (applied_preset != preset || settings.upscaler == UcSettings::UpscalerOff) failed = false;
+    // dw8port: latched for the whole frame (FrameUpscaler), before Active() below reads it.
+    const int upscaler = settings.upscaler.load();
+    const bool method_changed = applied_upscaler != upscaler;
+    applied_upscaler = upscaler;
+    // dw8port: another method is tried again after a failure as well.
+    if (applied_preset != preset || method_changed || upscaler == UcSettings::UpscalerOff) {
+        failed = false;
+    }
     const bool active = Active();
     const bool jitter_on = active && settings.jitter && !UcToggle::Disabled(1u << 25);
-    const int upscaler = settings.upscaler.load();
     const int output = settings.output_res.load();
     const bool output_changed = !scaled_session && !display_mode && applied_output != output;
     if (output_changed) {
@@ -363,29 +400,42 @@ bool TemporalUpscaler::OnFrameStart() {
         fsr4_failed = false;
     }
     const bool changed = output_changed || applied_preset != preset || active != last_active ||
-                         jitter_on != last_jitter || applied_upscaler != upscaler;
-    if (applied_upscaler != upscaler) {
+                         jitter_on != last_jitter || method_changed;
+    // dw8port: the camera is only forgotten when its tracking had stopped or the picture size
+    // changed. Another method (TAA -> FSR 3.1 -> DLAA) restarts its own history (`reset`) and
+    // keeps the camera: menus' model viewers give no new one, so forgetting it there stopped all
+    // anti-aliasing until the next stage.
+    const bool camera_restart =
+        output_changed || applied_preset != preset || active != last_active;
+    if (method_changed) {
         // A failed provider keeps a fatal flag internally; a user retry gets a fresh context.
         scheduler.Finish();
         fsr4 = std::make_unique<Fsr4Upscaler>(instance, scheduler);
         if (UcSettings::IsFsr4(upscaler)) UcSettings::Get().fsr4_problem = nullptr;
     }
-    if (applied_upscaler != upscaler) fsr4_failed = false; // retry after a menu change
+    if (method_changed) fsr4_failed = false; // retry after a menu change
     // Dynamic scene resolution scaling (live preset switching) works on all GPUs.
     // On GPUs without D32S8 blit support, UI depth is cleared instead of copied from scene.
     if (display_mode) {
         scene_targets.SetSize({}); // the patch's scene size (render_width/height from the frame)
     } else if (!scaled_session) {
-        // Live presets (UC_LIVE_PRESETS=1, in progress for Uncharted: some passes still read
-        // the reduced proxies at native coordinates): the scene draws into reduced proxies of
-        // the game's native-size targets, and the upscaler rebuilds the HDR scene at the native
-        // size before the tonemap. Otherwise the upscaler runs at the native size (DLAA).
+        // Live presets: the scene draws into reduced proxies of the game's native-size targets,
+        // and the upscaler rebuilds the HDR scene at the native size before the tonemap.
+        // Otherwise the upscaler runs at the native size (DLAA).
+        // dw8port: on for DW8 (menu "Upscaling"; its pixel shaders sample the scene targets with
+        // normalized coordinates only). UC_LIVE_PRESETS=0 keeps the native size.
         static const bool live_presets = [] {
             const char* env = std::getenv("UC_LIVE_PRESETS");
-            return env && env[0] == '1';
+            return !env || env[0] != '0';
         }();
-        scene_targets.SetSize(
-            SceneResolution::ForPreset(active && live_presets ? preset : 0, {}));
+        if (scene_targets.SetSize(SceneResolution::ForPreset(
+                active && live_presets && may_reduce ? preset : 0, {}))) {
+            reset = true;
+            jitter_index = 0;
+        }
+        if (scene_targets.Reduced() && ++collect_frames % 128 == 0) {
+            scene_targets.Collect();
+        }
         render_width = scene_targets.Size().width;
         render_height = scene_targets.Size().height;
     }
@@ -396,7 +446,6 @@ bool TemporalUpscaler::OnFrameStart() {
     if (changed) jitter_index = 0;
     applied_preset = preset;
     applied_output = output;
-    applied_upscaler = upscaler;
     last_active = active;
     last_jitter = jitter_on;
     dispatched_last_frame = false;
@@ -415,7 +464,7 @@ bool TemporalUpscaler::OnFrameStart() {
     // Halton(2, 3); the menu or toggle 1 << 25 disables it.
     if (!jitter_on) {
         jitter = {};
-        return changed;
+        return camera_restart;
     }
     // CameraMotion::OnDisplayPass has already cleared Depth(). Use the context's render
     // size, which survives the frame boundary (Performance 960 -> 1920 needs 32 phases).
@@ -423,7 +472,7 @@ bool TemporalUpscaler::OnFrameStart() {
         : Motion::JitterPhases(scene_targets.Size().width, SceneResolution::Size{}.width);
     jitter_index = jitter_index % phases + 1;
     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
-    return changed;
+    return camera_restart;
 }
 
 void TemporalUpscaler::OnDispatch(u64 cs_hash) {
@@ -431,6 +480,15 @@ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
     // shader 3371ae8d), the first pass after the HDR scene is complete.
     if ((cs_hash != trigger_hash && cs_hash != 0x3371ae8d) || done_this_frame || Scaled()) {
         return;
+    }
+    // dw8port (UC_SHARED_ORDER=3): the scene goes to the GPU on its own (no resources of the
+    // current pass are bound yet).
+    if (UcSharedOrder::Mode() >= 3 && UcSharedOrder::regions.load(std::memory_order_relaxed) &&
+        !UcSharedOrder::scene_submitted) {
+        scheduler.Flush();
+        UcSharedOrder::scene_submitted = true;
+        UcSharedOrder::scene_late_flushes = 0;
+        UcSharedOrder::scene_submits.fetch_add(1, std::memory_order_relaxed);
     }
     // ucport: before the upscale, frame generation takes the scene depth and the motion
     // vectors (with the upscaler off as well).
@@ -441,19 +499,36 @@ void TemporalUpscaler::OnDispatch(u64 cs_hash) {
     // The scene is complete: later passes are not jittered, the next display pass starts a frame.
     done_this_frame = true;
     if (failed || display_mode) { // display mode: OnDisplayPass upscales the tonemapped frame
+        NoteUpscale(false);
         return;
     }
+    // dw8port: says once per episode why a selected method is not running (about 1 second).
+    static u32 skipped_frames = 0;
     if (!scene_color || !camera_motion.Ready() || !Active()) {
+        NoteUpscale(false);
         reset = true;
+        if (Active() && ++skipped_frames == 120) {
+            std::printf("Upscaler: %s selected but not running (scene colour %s, depth %s, "
+                        "camera %s)\n",
+                        UcSettings::UpscalerName(FrameUpscaler()),
+                        scene_color ? "yes" : "no", camera_motion.Depth() ? "yes" : "no",
+                        camera_motion.Ready() ? "yes" : "no");
+        }
         return;
     }
+    if (skipped_frames >= 120) {
+        std::printf("Upscaler: %s running again\n",
+                    UcSettings::UpscalerName(FrameUpscaler()));
+    }
+    skipped_frames = 0;
     Run();
+    NoteUpscale(dispatched_last_frame);
 }
 
 bool TemporalUpscaler::EnsureResources(u32 w, u32 h, u32 ow, u32 oh, bool hdr) {
     // DLSS, like FSR 4, has its own context: no portable FSR 3 context is made.
     const bool use_fsr4 = UseFsr4() || UseDlss();
-    const bool use_taa = UcSettings::Get().upscaler == UcSettings::UpscalerTaa;
+    const bool use_taa = FrameUpscaler() == UcSettings::UpscalerTaa;
     if (use_taa && (w != ow || h != oh)) {
         std::printf("TAA: remove UC_RENDER_RES to use native-resolution TAA\n");
         return false;
@@ -689,11 +764,11 @@ void TemporalUpscaler::CreatePipelines() {
     taa_sharpen_pipeline = compute(TAA_SHARPEN_COMP, *taa_sharpen_pipeline_layout);
     taa_sharpen_ldr_pipeline = compute(TAA_SHARPEN_LDR_COMP, *taa_sharpen_pipeline_layout);
     {
-        // dw8port: binding 7 = the strand hair mask (sampled).
-        std::array<vk::DescriptorSetLayoutBinding, 8> bindings{};
+        // dw8port: binding 7 = the strand hair mask, 8 = the effects mask (sampled).
+        std::array<vk::DescriptorSetLayoutBinding, 9> bindings{};
         for (u32 i = 0; i < bindings.size(); ++i) {
             bindings[i] = {.binding = i,
-                .descriptorType = i < 4 || i == 7 ? vk::DescriptorType::eCombinedImageSampler
+                .descriptorType = i < 4 || i >= 7 ? vk::DescriptorType::eCombinedImageSampler
                                                   : vk::DescriptorType::eStorageImage,
                 .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute};
         }
@@ -743,13 +818,16 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
     }
     cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = u32(barriers.size()),
                              .pImageMemoryBarriers = barriers.data()});
-    const std::array<vk::ImageView, 8> views{
+    // dw8port: 8 = the effects mask (the hair image stands in when there is none this frame).
+    const bool effects = mask_ready && ReactiveOn();
+    const std::array<vk::ImageView, 9> views{
         color, depth, *motion_view, *taa_history_views[1 - taa_next],
-        *output_view, *taa_history_views[taa_next], *opaque_view, *hair_view};
-    std::array<vk::DescriptorImageInfo, 8> infos{};
-    std::array<vk::WriteDescriptorSet, 8> writes{};
+        *output_view, *taa_history_views[taa_next], *opaque_view, *hair_view,
+        effects ? *reactive_view : *hair_view};
+    std::array<vk::DescriptorImageInfo, 9> infos{};
+    std::array<vk::WriteDescriptorSet, 9> writes{};
     for (u32 i = 0; i < infos.size(); ++i) {
-        const bool sampled = i < 4 || i == 7;
+        const bool sampled = i < 4 || i >= 7;
         infos[i] = {.sampler = sampled ? *taa_sampler : vk::Sampler{},
                     .imageView = views[i], .imageLayout = vk::ImageLayout::eGeneral};
         writes[i] = {.dstBinding = i, .descriptorCount = 1,
@@ -770,14 +848,22 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
     // noise; YCoCg clipping and the reconstruction made it worse. Default: all off.
     params.pad |= (UcToggle::Disabled(UcToggle::TaaTonemapBlend) ? 1u << 8 : 0u) |
                   (UcToggle::Disabled(UcToggle::TaaClip) ? 2u << 8 : 0u) |
-                  (UcToggle::Disabled(UcToggle::TaaVariance) ? 4u << 8 : 0u) |
-                  (UcToggle::Disabled(UcToggle::TaaFilter) ? 8u << 8 : 0u) |
-                  (UcToggle::Disabled(UcToggle::TaaKeepNearerHistory) ? 16u << 8 : 0u);
+                  (UcToggle::Disabled(UcToggle::TaaVariance) ? 4u << 8 : 0u);
+    // dw8port: bit 54 (the 3x3 reconstruction) now switches the characters' motion for the
+    // anti-aliasing (CameraMotion::RecordMotion); UC_TAA_VARIANT=8 still selects the reconstruction.
     // dw8port: menu "TAA mode" Sharp = variant bits 32 (the current frame's own sample, no
     // bilinear un-jitter) and 64 (Catmull-Rom history). UC_TAA_VARIANT=<bits> flips variant
     // bits for A/B tests (e.g. 32: Sharp's sample without its history filter).
     if (UcSettings::Get().taa_mode == UcSettings::TaaSharp) {
         params.pad |= (32u | 64u) << 8;
+    }
+    // less smear on moving characters. UC_TAA_VARIANT=128 or UC_TOGGLE_FILE bit 55: the old resolve.
+    params.pad |= UcToggle::Disabled(UcToggle::TaaKeepNearerHistory) ? 0u : 128u << 8;
+    params.pad |= effects ? 256u << 8 : 0u;
+    static bool effects_reported = false;
+    if (effects && !effects_reported) {
+        effects_reported = true;
+        std::printf("TAA: effects mask in use (weapon trails, sparks, fire keep no history)\n");
     }
     static const u32 variant_env = [] {
         const char* value = std::getenv("UC_TAA_VARIANT");
@@ -825,8 +911,12 @@ void TemporalUpscaler::RecordTaa(vk::CommandBuffer cmdbuf, vk::ImageView color,
 void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, bool ldr, u32 w,
                                     u32 h) {
     const auto& settings = UcSettings::Get();
-    const float extra = std::clamp(settings.sharpness.load(), 0.0f, 2.0f) - 1.0f;
-    if (!settings.sharpen || extra <= 0.0f) {
+    // dw8port: DLSS ignores its sharpness parameter (removed by NVIDIA), so its whole slider is
+    // this pass; FSR sharpens itself up to 1.
+    const bool dlss = UseDlss();
+    const float extra = dlss ? std::clamp(settings.dlss_sharpness.load(), 0.0f, 1.0f)
+                             : std::clamp(settings.sharpness.load(), 0.0f, 2.0f) - 1.0f;
+    if ((!dlss && !settings.sharpen) || extra <= 0.0f) {
         return;
     }
     const auto device = instance.GetDevice();
@@ -915,10 +1005,12 @@ void TemporalUpscaler::ExtraSharpen(vk::CommandBuffer cmdbuf, vk::Image target, 
 void TemporalUpscaler::OnBlendedSceneDraw() {
     // The mask is opt-in (menu, UC_REACTIVE=1): on Bloodborne's thin mist it trades trails for
     // jitter shimmer, which looked worse. Toggle 1 << 27 switches it off.
+    ++blended_draws;
     if (snapshot_taken || !scene_color || !Active() || !ReactiveOn()) {
         return;
     }
     snapshot_taken = true;
+    blended_draws = 0;
     auto& color = texture_cache.GetImage(scene_color);
     // With a live preset the scene is in the reduced proxy: the mask and the FSR context
     // must use that size, or each frame would recreate the context (native <-> reduced).
@@ -986,7 +1078,16 @@ void TemporalUpscaler::OnBlendedSceneDraw() {
     opaque_valid = true;
 }
 
-void TemporalUpscaler::OnSceneComposite() {
+void TemporalUpscaler::OnSceneComposite(u32 indices) {
+    if (FrameUpscaler() == UcSettings::UpscalerTaa) {
+        // dw8port: DW8 draws its effects as quads (4 indices) into the target its lighting and fog
+        // passes (3 or 6 indices) filled before: a full-screen pass right after the snapshot
+        // belongs to the scene, so the snapshot is taken again. The mask itself is made in Run().
+        if (snapshot_taken && blended_draws < 8 && (indices == 3 || indices == 6)) {
+            snapshot_taken = false;
+        }
+        return;
+    }
     if (!opaque_valid || mask_ready || failed || !ReactiveOn()) {
         return;
     }
@@ -1033,8 +1134,12 @@ bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
     // Relative color change times the scale (default 1), zero below the threshold (0.2), at
     // most the maximum (0.9, never fully reactive) — the defaults of AMD's mask generator.
     const auto& settings = UcSettings::Get();
-    const std::array<float, 3> params{settings.reactive_scale, settings.reactive_max,
-                                      settings.reactive_threshold};
+    // dw8port: TAA drops the history of a clear effect completely.
+    const bool taa = FrameUpscaler() == UcSettings::UpscalerTaa;
+    const std::array<float, 3> params =
+        taa ? std::array<float, 3>{2.0f, 1.0f, 0.1f}
+            : std::array<float, 3>{settings.reactive_scale, settings.reactive_max,
+                                   settings.reactive_threshold};
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         const vk::ImageMemoryBarrier2 to_write{
             .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -1090,7 +1195,7 @@ bool TemporalUpscaler::RecordReactive(vk::ImageView color_view) {
 
 void TemporalUpscaler::Run() {
     if (auto* profiler = GpuProfiler::Get()) {
-        const char* label = UcSettings::Get().upscaler == UcSettings::UpscalerTaa
+        const char* label = FrameUpscaler() == UcSettings::UpscalerTaa
             ? "upscaler Run (TAA)" : "upscaler Run (FSR)";
         profiler->Mark(0xF5A0'0000ull ^ std::hash<std::string_view>{}(label),
                        [label] { return std::string{label}; });
@@ -1119,8 +1224,15 @@ void TemporalUpscaler::Run() {
         if (!reported) {
             reported = true;
             std::printf("Upscaler: anti-aliasing the %ux%u HDR scene (%s)\n", ow, oh,
-                        UcSettings::UpscalerName(UcSettings::Get().upscaler));
+                        UcSettings::UpscalerName(FrameUpscaler()));
         }
+        // dw8port: and each scene size that is scaled up.
+        static u32 reported_width = 0;
+        if (reduced && reported_width != w) {
+            std::printf("Upscaler: %ux%u scene upscaled to %ux%u (%s)\n", w, h, ow, oh,
+                        UcSettings::UpscalerName(FrameUpscaler()));
+        }
+        reported_width = reduced ? w : 0;
     }
     if (!EnsureResources(w, h, ow, oh, true)) {
         failed = true;
@@ -1133,8 +1245,11 @@ void TemporalUpscaler::Run() {
         CachedView(color, vk::Format::eR16G16B16A16Sfloat, vk::ImageAspectFlagBits::eColor);
 
     scheduler.EndRendering();
-    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
+    if (!reduced) { // dw8port: a reduced scene's depth is read from its proxy, no native copy
+        runtime.Transit(&depth, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+    }
     runtime.Transit(&color, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
                     vk::AccessFlagBits2::eShaderRead);
     runtime.FlushBarriers();
@@ -1192,6 +1307,7 @@ void TemporalUpscaler::Run() {
                 vk::ImageLayout::eGeneral, all, vk::AccessFlagBits2::eShaderRead);
 
     const bool has_reactive = mask_ready || RecordReactive(input_color_view);
+    mask_ready = has_reactive; // dw8port: RecordTaa binds it
 
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_frame).count();
@@ -1201,7 +1317,7 @@ void TemporalUpscaler::Run() {
     last_frame = now;
 
     bool dispatched = false;
-    if (UcSettings::Get().upscaler == UcSettings::UpscalerTaa) {
+    if (FrameUpscaler() == UcSettings::UpscalerTaa) {
         RecordTaa(cmdbuf, input_color_view, input_depth_view);
         dispatched = true;
     } else if (UseFsr4()) {
@@ -1294,7 +1410,7 @@ void TemporalUpscaler::Run() {
     if (dispatched) {
         reset = false;
         dispatched_last_frame = true;
-        if (UcSettings::Get().upscaler != UcSettings::UpscalerTaa) {
+        if (FrameUpscaler() != UcSettings::UpscalerTaa) {
             ExtraSharpen(cmdbuf, vk::Image(output_image), false, ow, oh);
         }
         // The result replaces the scene color's RGB (its alpha carries data for the post).
@@ -1345,12 +1461,10 @@ void TemporalUpscaler::Run() {
              .descriptorType = vk::DescriptorType::eSampledImage,
              .pImageInfo = &hair_info},
         }};
-        // Debug (menu or toggle 1 << 28): the reactive mask in red over a darkened frame;
+        // Debug (menu): the reactive mask in red over a darkened frame;
         // or the motion vectors (menu); dw8port: or the strand hair mask in green.
         const int debug_view = UcSettings::Get().debug_view;
-        const u32 mode = has_reactive && (debug_view == UcSettings::DebugReactive ||
-                                          UcToggle::Disabled(1u << 28))
-                             ? 1
+        const u32 mode = has_reactive && debug_view == UcSettings::DebugReactive ? 1
                          : debug_view == UcSettings::DebugMotion ? 2
                          : debug_view == UcSettings::DebugHair   ? 3
                                                                  : 0;
@@ -1521,14 +1635,26 @@ void TemporalUpscaler::CaptureFrameGen() {
         return;
     }
     auto& depth = texture_cache.GetImage(camera_motion.Depth());
-    const auto depth_view =
-        CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);
+    // dw8port: a reduced scene gives its depth and motion at its own size (the characters' motion
+    // was drawn at that size too); the generator takes inputs smaller than the picture.
+    const bool reduced =
+        !scaled_session && scene_targets.Reduced() && scene_targets.EligibleScene(depth);
+    vk::ImageView depth_view;
     scheduler.EndRendering();
-    runtime.Transit(&depth, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader,
-                    vk::AccessFlagBits2::eShaderRead);
-    runtime.FlushBarriers();
+    if (reduced) {
+        VideoCore::ImageViewInfo info;
+        info.format = depth.info.pixel_format;
+        depth_view = scene_targets.Read(camera_motion.Depth(), info).view;
+    } else {
+        depth_view = CachedView(depth, depth.info.pixel_format, vk::ImageAspectFlagBits::eDepth);
+        runtime.Transit(&depth, vk::ImageLayout::eGeneral,
+                        vk::PipelineStageFlagBits2::eComputeShader,
+                        vk::AccessFlagBits2::eShaderRead);
+        runtime.FlushBarriers();
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
-    const u32 w = depth.info.size.width, h = depth.info.size.height;
+    const u32 w = reduced ? scene_targets.Size().width : depth.info.size.width;
+    const u32 h = reduced ? scene_targets.Size().height : depth.info.size.height;
     // The same motion vectors the upscaler computes: camera motion, previous minus current.
     if (const vk::ImageView motion = frame_generator->BeginCapture(cmdbuf, depth_view, w, h)) {
         EnsureHairImage(w, h);
@@ -1543,13 +1669,47 @@ void TemporalUpscaler::CaptureFrameGen() {
             .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
         };
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &hair_barrier});
-        camera_motion.RecordMotion(cmdbuf, depth_view, motion, *hair_view, w, h);
+        // dw8port: with the characters' own motion (ObjectMotion, on when frame generation is on at
+        // the start); the anti-aliasing keeps the camera's unless object_motion=1.
+        camera_motion.RecordMotion(cmdbuf, depth_view, motion, *hair_view, w, h, true);
+        // dw8port: with the game's camera (near and far planes, field of view).
+        const bool velocity = camera_motion.VelocityMode();
         frame_generator->EndCapture(cmdbuf, Active() ? jitter : std::array<float, 2>{},
-                                    camera_motion.Ready());
+                                    camera_motion.Ready(),
+                                    velocity ? 0.0f : camera_motion.Near(),
+                                    velocity ? 0.0f : camera_motion.Far(),
+                                    velocity ? 0.0f : camera_motion.VerticalFov());
+        frame_generator->SetLabelCameras(camera_motion.LabelCameras());
     }
 }
 
-void TemporalUpscaler::OnDrawRecorded(u64 ps_hash, VideoCore::ImageId color) {
+bool TemporalUpscaler::IsComposite(u64 ps_hash, u64 vs_hash, VideoCore::ImageId color) {
+    // The game has several composite pixel shaders (479d972ec0dcacc6 in battle, others in Rage mode
+    // and in the gallery), all drawn as one full-screen quad with this vertex shader; the HUD uses
+    // others. Known only by the first one, the picture before the HUD was missing during Rage: the
+    // generated frames then bent the HUD along with the scene (health bar, map, K.O. count).
+    constexpr u64 CompositeVs = 0x914d45ee3b0ec8e6ULL;
+    if (vs_hash != CompositeVs || !color ||
+        !FrameCapture::IsDisplayBuffer(texture_cache.GetImage(color).info.guest_address)) {
+        return false;
+    }
+    static std::array<u64, 8> seen{};
+    for (u64& known : seen) {
+        if (known == ps_hash) {
+            break;
+        }
+        if (known == 0) {
+            known = ps_hash;
+            std::printf("Composite pass: pixel shader %016llx\n",
+                        static_cast<unsigned long long>(ps_hash));
+            break;
+        }
+    }
+    return true;
+}
+
+void TemporalUpscaler::OnDrawRecorded(u64 ps_hash, u64 vs_hash, VideoCore::ImageId color) {
+    const bool composite = IsComposite(ps_hash, vs_hash, color);
     // dw8port: anti-aliasing (menu DISPLAY > Anti-aliasing). The game's composite pass (pixel
     // shader 479d972ec0dcacc6, UC_FXAA_PS overrides) writes the finished scene into the display
     // buffer; the HUD draws after it, so the filter runs here and leaves the HUD sharp.
@@ -1558,13 +1718,13 @@ void TemporalUpscaler::OnDrawRecorded(u64 ps_hash, VideoCore::ImageId color) {
             const char* env = std::getenv("UC_FXAA_PS");
             return env && env[0] ? std::strtoull(env, nullptr, 16) : 0x479d972ec0dcacc6ULL;
         }();
-        if (ps_hash == fxaa_ps) {
+        if (ps_hash == fxaa_ps || composite) {
             RunFxaa(color);
         }
     }
     // This draw writes the finished picture into the display buffer before the UI; the frame
     // generator copies it (the frame without UI).
-    if (!hudless_hash || u32(ps_hash) != hudless_hash || !color || !frame_generator ||
+    if (!hudless_hash || (u32(ps_hash) != hudless_hash && !composite) || !color || !frame_generator ||
         !frame_generator->Wanted()) {
         return;
     }
@@ -1786,7 +1946,7 @@ std::array<u32, 2> TemporalUpscaler::SceneSize(u32 w, u32 h) const {
 }
 
 float TemporalUpscaler::SceneMipBias() const {
-    if (!Active() || UcSettings::Get().upscaler == UcSettings::UpscalerTaa) return 0.0f;
+    if (!Active() || FrameUpscaler() == UcSettings::UpscalerTaa) return 0.0f;
     const float render = float(UcSettings::Get().active_render_width.load());
     const float output =
         float(Scaled() || display_mode ? target_width : SceneResolution::Size{}.width);
@@ -2038,7 +2198,7 @@ void TemporalUpscaler::RunUiOnly(VideoCore::ImageId color_id, VideoCore::ImageId
 
 void TemporalUpscaler::RunScaled() {
     if (auto* profiler = GpuProfiler::Get()) {
-        const char* label = UcSettings::Get().upscaler == UcSettings::UpscalerTaa
+        const char* label = FrameUpscaler() == UcSettings::UpscalerTaa
             ? "upscaler RunScaled (TAA)" : "upscaler RunScaled (FSR)";
         profiler->Mark(0xF5A0'0000ull ^ std::hash<std::string_view>{}(label),
                        [label] { return std::string{label}; });
@@ -2133,12 +2293,12 @@ void TemporalUpscaler::RunScaled() {
     last_frame = now;
 
     // ucport: FSR 4 writes its HDR-format output, copied into the output-size UI image.
-    if (UseFsr4() || UseDlss() || UcSettings::Get().upscaler == UcSettings::UpscalerTaa) {
+    if (UseFsr4() || UseDlss() || FrameUpscaler() == UcSettings::UpscalerTaa) {
         barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
                 vk::ImageLayout::eUndefined, all, vk::AccessFlagBits2::eNone,
                 vk::ImageLayout::eGeneral, all, rw);
         bool ok4 = true;
-        if (UcSettings::Get().upscaler == UcSettings::UpscalerTaa) {
+        if (FrameUpscaler() == UcSettings::UpscalerTaa) {
             RecordTaa(cmdbuf, color_view, depth_view);
         } else if (UseDlss()) {
             ok4 = RecordDlss(cmdbuf,
@@ -2153,7 +2313,7 @@ void TemporalUpscaler::RunScaled() {
                             oh, frame_ms);
         }
         if (ok4) {
-            if (UcSettings::Get().upscaler != UcSettings::UpscalerTaa) {
+            if (FrameUpscaler() != UcSettings::UpscalerTaa) {
                 ExtraSharpen(cmdbuf, vk::Image(output_image), false, ow, oh);
             }
             barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
@@ -2187,7 +2347,7 @@ void TemporalUpscaler::RunScaled() {
                 DumpImages(instance, scheduler, cmdbuf, dump,
                            {{depth_image, source_width, source_height, 4, "depth", "f32",
                              vk::ImageAspectFlagBits::eDepth}});
-                if (UcSettings::Get().upscaler == UcSettings::UpscalerTaa &&
+                if (FrameUpscaler() == UcSettings::UpscalerTaa &&
                     std::getenv("UC_TAA_DIAGNOSTICS")) {
                     DumpImages(instance, scheduler, cmdbuf, dump,
                                {{vk::Image(taa_history[taa_next]),ow,oh,16,
@@ -2448,7 +2608,7 @@ bool TemporalUpscaler::DisplayOverride(VAddr address, Display& display) {
 namespace Vulkan {
 
 bool TemporalUpscaler::UseFsr4() const {
-    const int selected = UcSettings::Get().upscaler;
+    const int selected = FrameUpscaler();
     const bool supported = selected == UcSettings::UpscalerFsr411
                                ? instance.IsFsr411Supported()
                                : instance.IsFsr4Int8Supported();
@@ -2470,7 +2630,8 @@ bool TemporalUpscaler::RecordFsr4(vk::CommandBuffer cmdbuf, Fsr4Upscaler::Image 
         .output = {vk::Image(output_image), *output_view, ow, oh},
         .render_width = w,
         .render_height = h,
-        .preset = applied_preset,
+        // FSR 4 has no Ultra Quality model: it uses the one for Quality.
+        .preset = applied_preset > UcSettings::UltraQuality ? applied_preset - 1 : applied_preset,
         .jitter = {sign * jitter[0], sign * jitter[1]},
         .frame_ms = frame_ms,
         .near_plane = camera_motion.Near(),
@@ -2514,7 +2675,7 @@ bool TemporalUpscaler::UseDlss() const {
     if (retry) {
         failed_at_model = -1;
     }
-    return UcSettings::Get().upscaler == UcSettings::UpscalerDlss && dlss && dlss->Available() &&
+    return FrameUpscaler() == UcSettings::UpscalerDlss && dlss && dlss->Available() &&
            (!dlss_failed || retry);
 }
 
@@ -2555,7 +2716,7 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
             .jitter_y = sign * jitter[1],
             .reset = reset,
             .frame_ms = frame_ms,
-            .sharpness = settings.sharpen ? std::min(settings.sharpness.load(), 1.0f) : 0.0f,
+            .sharpness = 0.0f, // dw8port: ExtraSharpen
             // dw8port: strand hair as the bias current colour mask (bridge ABI 3).
             .bias_mask = HairMaskActive()
                              ? Dlss::Resource{vk::Image(hair_image), *hair_view,

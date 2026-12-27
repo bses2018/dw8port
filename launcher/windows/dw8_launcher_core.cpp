@@ -732,6 +732,10 @@ void LauncherSettings::Load(const IniFile& ini) {
     game_dir = ini.Get("game_dir");
     python = ini.Get("python");
     dll_dir = ini.Get("dll_dir");
+    steam_dir = ini.Get("steam_dir");
+    dlc = ini.GetInt("dlc", 1) != 0;
+    weapon_affinity = ini.Get("weapon_affinity", "normal");
+    if (weapon_affinity != "neutral" && weapon_affinity != "flinch") weapon_affinity = "normal";
     extra_env = ini.Get("extra_env");
     physics120 = ini.Get("physics120", "0");
     shader_prebuild = ini.GetInt("shader_prebuild", 1) != 0;
@@ -745,6 +749,9 @@ void LauncherSettings::Store(IniFile& ini) const {
     ini.Set("game_dir", game_dir);
     ini.Set("python", python);
     ini.Set("dll_dir", dll_dir);
+    ini.Set("steam_dir", steam_dir);
+    ini.Set("dlc", dlc ? "1" : "0");
+    ini.Set("weapon_affinity", weapon_affinity);
     ini.Set("extra_env", extra_env);
     ini.Set("physics120", physics120);
     ini.Set("shader_prebuild", shader_prebuild ? "1" : "0");
@@ -1051,7 +1058,7 @@ std::string IniLast(const std::string& text, const std::string& key, const char*
 }
 
 const char* kDefaultIni =
-    "# dw8port settings (in-game menu: Insert)\n"
+    "# dw8port settings (in-game menu: F10 or L3+R3)\n"
     "upscaler=off\n"
     "preset=0\n"
     "output_res=1920x1080\n"
@@ -1153,7 +1160,7 @@ LaunchResult Launch(const Paths& paths, const LauncherSettings& s, bool restarte
         return fail("the game is running already");
     }
     fs::create_directories(paths.User(), ec);
-    // Settings the in-game menu (Insert) edits; first start: no upscaler, no object motion.
+    // Settings the in-game menu (F10) edits; first start: no upscaler, no object motion.
     // The launcher writes this file too as soon as a setting is changed there, so a missing
     // default line is added before every start (the game's own defaults are not the port's:
     // object motion would be on).
@@ -1173,7 +1180,7 @@ LaunchResult Launch(const Paths& paths, const LauncherSettings& s, bool restarte
                     added = true;
                 }
             }
-            if (added) ini.Save("# dw8port settings (in-game menu: Insert)");
+            if (added) ini.Save("# dw8port settings (in-game menu: F10 or L3+R3)");
         }
     }
 
@@ -1252,9 +1259,9 @@ LaunchResult Launch(const Paths& paths, const LauncherSettings& s, bool restarte
     const std::string res = IniLast(ini_text, "output_res", R"([0-9]*x[0-9]*)");
     std::string rate = IniLast(ini_text, "frame_rate", R"([0-9]*)");
     const std::string vrr = IniLast(ini_text, "vrr", R"([0-9]*)");
-    if (rate != "60" && rate != "90" && rate != "120" && rate != "144" && rate != "165" && rate != "240") rate = "60";
+    if (rate != "30" && rate != "60" && rate != "90" && rate != "120" && rate != "144" && rate != "165" && rate != "240") rate = "60";
     int fps = std::stoi(rate);
-    if (vrr == "1") fps -= 3;
+    if (vrr == "1" && fps > 30) fps -= 3;  // 30 is below the variable-refresh range of most displays
     w.Set(L"DW8_FRAME_RATE_SETTING", L"1");
     std::vector<std::wstring> args;
     if (!res.empty() && res != "1920x1080")
@@ -1300,6 +1307,13 @@ LaunchResult Launch(const Paths& paths, const LauncherSettings& s, bool restarte
         for (const char c : fpsx) tag += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
         phys += Widen("-x" + tag);
     }
+    // Weapon affinity (Mods page; launcher.ini weapon_affinity, boot.sh reads it too): a game patch,
+    // so the patch file gets its own name. Normal adds nothing.
+    if (s.weapon_affinity == "neutral" || s.weapon_affinity == "flinch") {
+        args.push_back(Widen("affinity=" + s.weapon_affinity));
+        phys += Widen("-aff" + s.weapon_affinity);
+        log("Weapon affinity: " + s.weapon_affinity);
+    }
     // Model swaps: DW8_MODEL_POOL raises the model GPU pool blocks (the mods ask for it too).
     std::string pool = Narrow(EnvGet(env, L"DW8_MODEL_POOL"));
     if (!mod_pool.empty()) {
@@ -1316,8 +1330,18 @@ LaunchResult Launch(const Paths& paths, const LauncherSettings& s, bool restarte
     if (const std::wstring custom = EnvGet(env, L"DW8_PATCHES"); !custom.empty()) {
         patches = custom;
     } else {
+        // The patch tools' own text is part of the file's name: after an update of the port the file is
+        // made again whatever the dates of the unpacked tools are.
+        std::uint32_t version = 2166136261u;
+        for (const wchar_t* name : {L"dw8_patches.py", L"dw8_ultrawide.py", L"disasm.py", L"dw8_native_menu.py"}) {
+            std::string text;
+            if (ReadText(paths.port / L"tools" / name, text))
+                for (const unsigned char c : text) version = (version ^ c) * 16777619u;
+        }
+        wchar_t tools_tag[16];
+        std::swprintf(tools_tag, 16, L"-t%08x", version);
         const fs::path file = out / (L"patches-res-" + Widen(res.empty() ? "1920x1080" : res) + hud + L"-fps" +
-                                     std::to_wstring(fps) + L"-fov-cheats" + phys + gtab + L".bin");
+                                     std::to_wstring(fps) + L"-fov-cheats" + phys + gtab + tools_tag + L".bin");
         const fs::path tool = paths.port / L"tools" / L"dw8_patches.py";
         const fs::path wide_tool = paths.port / L"tools" / L"dw8_ultrawide.py";
         // Made again when an input is newer: the patch tool, the modules it imports, the game image.
@@ -1347,6 +1371,16 @@ LaunchResult Launch(const Paths& paths, const LauncherSettings& s, bool restarte
             if (EnvGet(env, L"UC_LINKDATA_MODS").empty()) w.Set(L"UC_LINKDATA_MODS", (gtab_dir / L"linkdata").wstring());
             fs::create_directories(banners.parent_path(), ec);
             fs::copy(gtab_dir / L"textures", banners, fs::copy_options::recursive, ec);
+        }
+    }
+    // Imported DLC outfits (the DLC page, tools/dw8_dlc.py): only finished packs are in the manifest.
+    // A folder given in the environment or the extra variables wins.
+    if (EnvGet(env, L"DW8_DLC_DIR").empty()) {
+        std::string set;
+        if (s.dlc && ReadText(paths.Dlc() / L"dw8-dlc-set.txt", set) && set.rfind("dw8-dlc-set 1", 0) == 0 &&
+            set.find(" complete") != std::string::npos) {
+            w.Set(L"DW8_DLC_DIR", paths.Dlc().wstring());
+            log("DLC outfits: " + PathText(paths.Dlc()));
         }
     }
     w.Set(L"UC_RESTART_COMMAND", QuoteArg(paths.exe.wstring()) + L" --play --restarted");

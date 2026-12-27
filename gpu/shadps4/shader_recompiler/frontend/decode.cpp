@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "core/libraries/kernel/process.h"
 #include "shader_recompiler/frontend/decode.h"
+#include "video_core/renderer_vulkan/vk_gpu_submit.h"
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -108,10 +111,54 @@ bool IsVop3BEncoding(Opcode opcode) {
            opcode == Opcode::V_MAD_U64_U32 || opcode == Opcode::V_MAD_I64_I32;
 }
 
+u32& IllegalInstructionCount() {
+    thread_local u32 count = 0;
+    return count;
+}
+
+bool HoldsIllegalWords(const u32* code, size_t num_words) {
+    if (!UcGpuSubmit::ShaderGuard()) {
+        return false;
+    }
+    // Stops at the first word that is no instruction: past it the decoder reads garbage, and a
+    // two-word instruction there could step over the end of the span.
+    const u32 before = IllegalInstructionCount();
+    const u32* end = code + num_words;
+    GcnCodeSlice slice(code, end);
+    GcnDecodeContext decoder;
+    while (slice.position() < end) {
+        decoder.decodeInstruction(slice);
+        if (IllegalInstructionCount() != before) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ucport: from dw8xl-pc-port 7f63c1e. Only reached with the shader memory guard on, where the
+// assertions below would have stopped the game.
+GcnInst GcnDecodeContext::substituteEndProgram(u32 token, const GcnCodeSlice& code) {
+    static std::atomic<u32> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+        LOG_ERROR(Render_Recompiler, "illegal shader instruction {:#x} before {}: treated as "
+                  "s_endpgm", token, fmt::ptr(code.position()));
+    }
+    ++IllegalInstructionCount();
+    static constexpr u32 EndProgram = 0xBF810000u; // s_endpgm
+    GcnCodeSlice substitute(&EndProgram, &EndProgram + 1);
+    return decodeInstruction(substitute);
+}
+
 GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
     const uint32_t token = code.at(0);
 
     InstEncoding encoding = GetInstructionEncoding(token);
+    if (encoding == InstEncoding::ILLEGAL && UcGpuSubmit::ShaderGuard()) [[unlikely]] {
+        // ucport (dw8xl-pc-port GitHub #32): a shader or fetch shader read while its memory held
+        // no code (0xffffffff) ended the game. The word stands for s_endpgm instead.
+        code.readu32();
+        return substituteEndProgram(token, code);
+    }
     ASSERT_MSG(encoding != InstEncoding::ILLEGAL, "illegal encoding: {:#x}", token);
     uint32_t encodingLen = getEncodingLength(encoding);
 
@@ -123,6 +170,18 @@ GcnInst GcnDecodeContext::decodeInstruction(GcnCodeSlice& code) {
         decodeInstruction32(encoding, code);
     } else {
         decodeInstruction64(encoding, code);
+    }
+
+    // ucport (dw8xl-pc-port GitHub #33): other words that hold no code decode to an opcode the
+    // format table does not have (updateInstructionMeta asserts on it); with the guard they
+    // stand for s_endpgm as well.
+    if (UcGpuSubmit::ShaderGuard()) {
+        if (const InstFormat format =
+                InstructionFormat(encoding, mapEncodingOp(encoding, m_instruction.opcode));
+            format.src_type == ScalarType::Undefined || format.dst_type == ScalarType::Undefined)
+            [[unlikely]] {
+            return substituteEndProgram(token, code);
+        }
     }
 
     // Update instruction meta info.

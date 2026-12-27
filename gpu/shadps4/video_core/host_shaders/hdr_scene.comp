@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// dw8port HDR output: the highlight layer. A port of Dynasty Warriors 8's composite / tone map
+// pixel shader 479d972ec0dcacc6 (with its vertex shader 914d45ee3b0ec8e6), run right after that
+// draw with the same image views, the game's samplers and its constants. The game's draw writes
+// min(curve(x), 1) into the 8-bit display buffer; this pass writes, in float,
+//     delta = extended_curve(x) - min(curve(x), 1)
+// per channel: zero up to the knee, the part of the picture the 8-bit target cannot hold above
+// it. The presenter adds it to the finished frame where the HUD did not cover the scene.
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, rgba16f) uniform writeonly image2D dst;
+layout(binding = 1) uniform texture2D t_scene; // RGBA16F scene colour (after our AA)
+#ifdef EXPOSURE_1D
+layout(binding = 2) uniform texture1D t_exposure; // 1x1 R32F auto exposure
+#else
+layout(binding = 2) uniform texture2D t_exposure;
+#endif
+layout(binding = 3) uniform texture2D t_dof;   // blurred scene, exposed; a = blur amount
+layout(binding = 4) uniform texture2D t_bloom;
+layout(binding = 5) uniform texture2D t_glare;
+layout(binding = 6) uniform texture2D t_star;
+layout(binding = 7) uniform sampler s_scene;
+layout(binding = 8) uniform sampler s_exposure;
+layout(binding = 9) uniform sampler s_dof;
+layout(binding = 10) uniform sampler s_bloom;
+layout(binding = 11) uniform sampler s_glare;
+layout(binding = 12) uniform sampler s_star;
+
+layout(push_constant, std430) uniform Push {
+    vec4 ps[9];    // the pixel shader's constants, floats 0..35
+    vec4 uv_scale; // xy: scale of every interpolant; zw: offset of the centre one
+    vec4 uv_off_a; // offsets of interpolant 1 (xy, zw)
+    vec4 uv_off_b; // offsets of interpolant 2 (xy, zw)
+    vec4 vp;       // the draw's viewport: xscale, yscale, xoffset, yoffset
+    vec4 pos;      // xy: the quad's position offset; zw: first pixel of the rectangle
+    vec4 curve;    // xk, yk, slope at the knee, M (peak / paper white), before the game's gamma
+    vec4 misc;     // xy: end of the rectangle (exclusive); z: 1 = SDR part shown with gamma 2.2
+} pc;
+
+const float FLT_MAX = 3.4028234663852886e+38;
+const vec3 LUMA = vec3(0.2989999949932098388671875, 0.58700001239776611328125,
+                       0.114000000059604644775390625);
+
+float C(int i) { return pc.ps[i >> 2][i & 3]; }
+float luma(vec3 c) { return dot(c, LUMA); }
+// The game's guards: a sample with a NaN counts as black, negatives are cut.
+vec3 clean(vec4 t) { return any(isnan(t)) ? vec3(0.0) : max(t.rgb, vec3(0.0)); }
+float zmul(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }
+vec3 zmul(vec3 a, vec3 b) { return vec3(zmul(a.x, b.x), zmul(a.y, b.y), zmul(a.z, b.z)); }
+float rcp(float v) { return clamp(1.0 / v, -FLT_MAX, FLT_MAX); }
+vec4 scene(vec2 uv) { return textureLod(sampler2D(t_scene, s_scene), uv, 0.0); }
+// How the presenter shows a value of the display buffer (hdr_compose.frag sdr_look): up to
+// white like a 2.2 gamma display (if chosen), linear above, so that
+// sdr_look(frame) + delta = look(extended curve) where the frame is the scene.
+vec3 look(vec3 c) {
+    if (pc.misc.z == 0.0) {
+        return c;
+    }
+    const vec3 v = max(c, vec3(0.0));
+    const vec3 e = mix(1.055 * pow(v, vec3(1.0 / 2.4)) - 0.055, v * 12.92,
+                       lessThan(v, vec3(0.0031308)));
+    return mix(pow(e, vec3(2.2)), v, greaterThan(v, vec3(1.0)));
+}
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy) + ivec2(pc.pos.zw);
+    if (p.x >= int(pc.misc.x) || p.y >= int(pc.misc.y)) {
+        return;
+    }
+    // The vertex shader: position = (in + pos) * 2 - 1 with y flipped, through the viewport;
+    // the quad's texture coordinate equals its input position.
+    const vec2 ndc = (vec2(p) + 0.5 - pc.vp.zw) / pc.vp.xy;
+    const vec2 unit = vec2((ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5) - pc.pos.xy;
+    if (any(lessThan(unit, vec2(0.0))) || any(greaterThan(unit, vec2(1.0)))) {
+        return;
+    }
+    const vec2 a0 = pc.uv_scale.xy * unit + pc.uv_scale.zw;
+    const vec2 a1xy = pc.uv_scale.xy * unit + pc.uv_off_a.xy;
+    const vec2 a1zw = pc.uv_scale.xy * unit + pc.uv_off_a.zw;
+    const vec2 a2xy = pc.uv_scale.xy * unit + pc.uv_off_b.xy;
+    const vec2 a2zw = pc.uv_scale.xy * unit + pc.uv_off_b.zw;
+
+    // The pixel shader. Scene coordinates go through its own scale / offset (constants 0..3).
+    const vec2 so = vec2(C(0), C(1)), ss = vec2(C(2), C(3));
+    const vec3 tl = clean(scene(ss * a1xy + so));
+    const vec3 tr = clean(scene(ss * a1zw + so));
+    const vec3 bl = clean(scene(ss * a2xy + so));
+    const vec3 br = clean(scene(ss * a2zw + so));
+    const float l_tl = luma(tl), l_tr = luma(tr), l_bl = luma(bl), l_br = luma(br);
+    const float dx = (l_bl + l_br) - (l_tl + l_tr);
+    const float dy = (l_tl + l_bl) - (l_tr + l_br);
+    const float inv = rcp(C(4) * min(abs(dx), abs(dy)) + 0.001000000047497451305389404296875);
+    const float span = C(5);
+    const vec2 d1 = clamp(vec2(zmul(dx, inv), zmul(dy, inv)), vec2(-span), vec2(span));
+    const vec2 uvc = ss * a0 + so;
+    const vec2 off1 = d1 * (span * vec2(C(8), C(9)));
+    const vec2 off2 = vec2(dx, dy) * vec2(C(10), C(11));
+    const vec3 sa = clean(scene(uvc - off1));
+    const vec3 sb = clean(scene(uvc + off1));
+    const vec3 sc = clean(scene(uvc - off2));
+    const vec3 sd = clean(scene(uvc + off2));
+    const vec3 sm = clean(scene(uvc));
+    const vec3 rgb_a = (sc + sd) * 0.5;
+    const vec3 rgb_b = rgb_a * 0.5 + (sa + sb) * 0.25;
+    const float l_b = luma(rgb_b), l_m = luma(sm);
+    const float l_max = max(l_m, max(l_tl, max(l_tr, max(l_bl, l_br))));
+    const float l_min = min(l_m, min(l_tl, min(l_tr, min(l_bl, l_br))));
+    const vec3 col = max((l_b > l_max || l_min > l_b) ? rgb_a : rgb_b, vec3(0.0));
+
+#ifdef EXPOSURE_1D
+    const float exposure = textureLod(sampler1D(t_exposure, s_exposure), 0.5, 0.0).x;
+#else
+    const float exposure = textureLod(sampler2D(t_exposure, s_exposure), vec2(0.5), 0.0).x;
+#endif
+    const vec4 dof = textureLod(sampler2D(t_dof, s_dof), a0, 0.0);
+    const vec3 bloom = textureLod(sampler2D(t_bloom, s_bloom), a0, 0.0).rgb;
+    const vec3 glare = textureLod(sampler2D(t_glare, s_glare), a0, 0.0).rgb;
+    const vec3 star = textureLod(sampler2D(t_star, s_star), a0, 0.0).rgb;
+
+    const vec3 exposed = col * exposure;
+    vec3 x = exposed + clamp(dof.a, 0.0, 1.0) * (dof.rgb - exposed);
+    x += bloom + vec3(C(12), C(13), C(14)) * glare;
+    const float lum = luma(x);
+    x += star * zmul(C(24), rcp(C(25))) * 0.5;
+    x = lum + vec3(C(32), C(33), C(34)) * (x * vec3(C(28), C(29), C(30)) - lum);
+
+    // The game's curve (Hable), per channel, then its gamma constant.
+    const vec3 num = x * (C(17) * x + C(18)) + C(19);
+    const vec3 den = x * (C(17) * x + C(20)) + C(21);
+    const vec3 den_rcp = clamp(1.0 / den, vec3(-FLT_MAX), vec3(FLT_MAX));
+    const vec3 y = C(23) * zmul(num, den_rcp) - C(22) * C(23);
+    const vec3 gamma = vec3(C(35));
+    const vec3 sdr = min(pow(abs(y), gamma), vec3(1.0)); // what the 8-bit target keeps
+
+    // The extension: same curve up to the knee, then on with the knee's slope and a smooth
+    // roll-off to the display's peak.
+    const float xk = pc.curve.x, yk = pc.curve.y, slope = pc.curve.z, peak = pc.curve.w;
+    const float room = max(peak - yk, 1e-4);
+    const vec3 ext = yk + room * (1.0 - exp(-slope * max(x - xk, vec3(0.0)) / room));
+    const bvec3 above = greaterThan(x, vec3(xk));
+    const vec3 hdr = pow(abs(mix(y, ext, above)), gamma);
+    vec3 delta = mix(vec3(0.0), look(hdr) - look(sdr), above);
+    if (any(isnan(delta)) || any(isinf(delta))) {
+        delta = vec3(0.0);
+    }
+    imageStore(dst, p, vec4(delta, 1.0));
+}

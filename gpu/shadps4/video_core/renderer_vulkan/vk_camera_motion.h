@@ -10,6 +10,7 @@
 
 #include "common/types.h"
 #include "ucport_settings.h"
+#include "video_core/renderer_vulkan/ui_labels.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/texture_cache/image.h"
@@ -81,14 +82,19 @@ public:
     /// Vertical field of view and near/far planes of the current camera.
     [[nodiscard]] float VerticalFov() const noexcept;
     [[nodiscard]] float Near() const noexcept;
+    /// dw8port (frame generation): the far plane (depth 1), or 0 when it is not known.
+    [[nodiscard]] float Far() const noexcept;
     // Current projection, previous projection, and row Z of previous-view * inverse-view.
     [[nodiscard]] std::array<std::array<float, 4>, 3> TaaDepthParameters() const noexcept;
+    /// dw8port: this frame's and the last one's camera, for the names over the enemies
+    /// (ui_labels.h).
+    [[nodiscard]] UiLabels::Cameras LabelCameras() const noexcept;
 
     /// Records the motion vector pass: `depth_view` (depth aspect, General layout) into
     /// `motion_view` (RG16F storage, General), pixels, previous minus current. dw8port:
     /// `hair_view` (R8 storage, General) receives the strand hair mask (0 without one).
     void RecordMotion(vk::CommandBuffer cmdbuf, vk::ImageView depth_view, vk::ImageView motion_view,
-                      vk::ImageView hair_view, u32 width, u32 height);
+                      vk::ImageView hair_view, u32 width, u32 height, bool objects = false);
     /// dw8port: the strand hair mask is produced this session (ObjectMotion::MaskEnabled).
     [[nodiscard]] bool HairMaskEnabled() const noexcept;
 

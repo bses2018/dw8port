@@ -20,15 +20,18 @@
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/frontend/decode.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/passes/srt.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
+#include "shader_recompiler/ucport_fragcoord_dither.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/cache_storage.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/motion_history.h"
 #include "video_core/renderer_vulkan/vk_draw_prep.h"
+#include "video_core/renderer_vulkan/vk_gpu_submit.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -425,6 +428,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
+        // ucport: from dw8xl-pc-port daa76bf (#19), off unless UC_FRAGCOORD_DITHER=1.
+        .fragcoord_dither_raw = [] {
+            const bool on = Shader::UcFragCoordDither();
+            if (on) {
+                std::printf("GPU: FragCoord dither on raw raster coords: on "
+                            "(UC_FRAGCOORD_DITHER=1, own shader cache folder)\n");
+            }
+            return on;
+        }(),
     };
     WarmUp();
 
@@ -474,7 +486,13 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
         if (!pgm || !pgm->Address<u32*>()) {
             return nullptr;
         }
-        const auto params = AmdGpu::GetParams(*pgm);
+        // ucport: shader memory guard: the regular path skips the draw and reports it.
+        const auto found = UcGpuSubmit::ShaderGuard() ? AmdGpu::TryGetParams(*pgm)
+                                                      : AmdGpu::GetParams(*pgm);
+        if (!found) {
+            return nullptr;
+        }
+        const auto& params = *found;
         if (params.hash != stage.hash) {
             return nullptr;
         }
@@ -560,6 +578,10 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 
 const ComputePipeline* PipelineCache::GetComputePipeline() {
     if (!RefreshComputeKey()) {
+        return nullptr;
+    }
+    // ucport: UC_SKIP_FILLED_SIZE (vk_gpu_submit.h, from dw8xl-pc-port a0dd480).
+    if (UcGpuSubmit::SkipDispatch(sel.infos[0]->pgm_hash)) {
         return nullptr;
     }
     // dw8port: Display > Large effect shaders: Skip (applied live).
@@ -964,6 +986,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.fetch_shader = std::nullopt;
 
     Shader::Backend::Bindings binding{};
+    // ucport: shader memory guard (vk_gpu_submit.h): a stage whose memory held no code skips the
+    // whole draw (set only where the guard took the place of an assertion).
+    bool no_code = false;
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
         const auto stage_in_idx = static_cast<u32>(stage_in);
         const auto stage_out_idx = static_cast<u32>(stage_out);
@@ -980,11 +1005,25 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
             return false;
         }
 
-        const auto params = AmdGpu::GetParams(*pgm);
+        const auto found = UcGpuSubmit::ShaderGuard() ? AmdGpu::TryGetParams(*pgm)
+                                                      : AmdGpu::GetParams(*pgm);
+        if (!found) {
+            UcGpuSubmit::ReportMissingShader(pgm->Address<const void*>(), "no shader binary info");
+            key.stage_hashes[stage_out_idx] = 0;
+            sel.infos[stage_out_idx] = nullptr;
+            no_code = true;
+            return false;
+        }
+        const auto& params = *found;
         std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
         std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
                  key.stage_hashes[stage_out_idx]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
+        if (!sel.infos[stage_out_idx] && !sel.worker) {
+            // Only the shader memory guard makes GetProgram return nothing here (CompileModule).
+            no_code = true;
+            return false;
+        }
         if (fetch_shader_) {
             sel.fetch_shader = fetch_shader_;
         }
@@ -995,6 +1034,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     sel.modules.fill(nullptr);
 
     bind_stage(HwStage::Fragment, SwStage::Fragment);
+    if (no_code) {
+        return false;
+    }
 
     const auto* fs_info = sel.infos[static_cast<u32>(SwStage::Fragment)];
     key.mrt_mask = fs_info ? fs_info->mrt_mask : 0u;
@@ -1068,6 +1110,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::Vs:
         bind_stage(HwStage::Vertex, SwStage::Vertex);
+        if (no_code) {
+            return false;
+        }
         break;
     default:
         LOG_WARNING(Render_Vulkan, "unimplemented shader stage {}", (u32)regs.stage_enable.raw);
@@ -1095,15 +1140,38 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
 bool PipelineCache::RefreshComputeKey() {
     Shader::Backend::Bindings binding{};
     const auto& cs_pgm = liverpool->GetCsRegs();
-    const auto cs_params = AmdGpu::GetParams(cs_pgm);
+    if (!UcGpuSubmit::ShaderGuard()) {
+        const auto cs_params = AmdGpu::GetParams(cs_pgm);
+        std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
+            GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
+        return true;
+    }
+    // ucport: shader memory guard (vk_gpu_submit.h): no shader there, or a program whose memory
+    // held words that are no instruction (GetProgram returns nothing): the dispatch is skipped.
+    const auto cs_found = AmdGpu::TryGetParams(cs_pgm);
+    if (!cs_found) {
+        UcGpuSubmit::ReportMissingShader(cs_pgm.Address<const void*>(), "no compute shader binary info");
+        return false;
+    }
     std::tie(sel.infos[0], sel.modules[0], sel.fetch_shader, compute_key.value) =
-        GetProgram(sel, HwStage::Compute, SwStage::Compute, cs_params, binding);
-    return true;
+        GetProgram(sel, HwStage::Compute, SwStage::Compute, *cs_found, binding);
+    return sel.infos[0] != nullptr;
 }
 
 vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::RuntimeInfo& runtime_info,
                                               const std::span<const u32>& code, size_t perm_idx,
                                               Shader::Backend::Bindings& binding) {
+    // ucport: shader memory guard (vk_gpu_submit.h, from dw8xl-pc-port 7f63c1e): a program whose
+    // memory holds words that are no instruction (the game rewrites shaders in its pools) is not
+    // translated and not cached: the draw is skipped and the shader read again by the next one.
+    // With the guard off HoldsIllegalWords is false (the decoder stops the game instead). A
+    // shader known to be oversized is not decoded on this thread (see below).
+    const u32 illegal_before = Shader::Gcn::IllegalInstructionCount();
+    if (!KnownOversized(info.pgm_hash) &&
+        Shader::Gcn::HoldsIllegalWords(code.data(), code.size())) {
+        UcGpuSubmit::ReportMissingShader(code.data(), "words that are no instruction");
+        return {};
+    }
     LOG_INFO(Render_Vulkan, "Compiling {} shader {:#x} {}", info.hw_stage, info.pgm_hash,
              perm_idx != 0 ? "(permutation)" : "");
     DumpShader(code, info.pgm_hash, info.hw_stage, perm_idx, "bin");
@@ -1124,6 +1192,11 @@ vk::ShaderModule PipelineCache::CompileModule(Shader::Info& info, Shader::Runtim
 
     const auto ir_program = Shader::TranslateProgram(code, pools, info, runtime_info, profile);
     auto spv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime_info, ir_program, binding);
+    if (UcGpuSubmit::ShaderGuard() && Shader::Gcn::IllegalInstructionCount() != illegal_before) {
+        // ucport: its fetch shader held no code and had no earlier good parse (fetch_shader.cpp).
+        UcGpuSubmit::ReportMissingShader(code.data(), "fetch shader without code");
+        return {};
+    }
     DumpShader(spv, info.pgm_hash, info.hw_stage, perm_idx, "spv");
 
     vk::ShaderModule module;
@@ -1221,6 +1294,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         auto start = binding;
         const auto module =
             CompileModule(new_program->info, runtime_info, params.code, 0, binding);
+        if (!module) {
+            return {}; // ucport: shader memory guard: nothing cached, the draw is skipped
+        }
         auto spec = Shader::StageSpecialization(new_program->info, runtime_info, profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
 
@@ -1264,6 +1340,9 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     if (it == program->modules.end()) {
         auto new_info = Shader::Info(hw_stage, sw_stage, params);
         module = CompileModule(new_info, runtime_info, params.code, perm_idx, binding);
+        if (!module) {
+            return {}; // ucport: shader memory guard: nothing cached, the draw is skipped
+        }
 
         RegisterShaderMeta(info, spec.fetch_shader_data, spec, perm_hash, perm_idx);
         std::unique_lock lk{programs_mutex};

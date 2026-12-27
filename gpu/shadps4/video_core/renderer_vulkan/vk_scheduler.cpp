@@ -43,9 +43,12 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
+    // dw8port (UC_SHARED_ORDER): its thread starts with the first fence that goes through it.
+    fence_hold = std::make_shared<FenceHold>(work_semaphore, UcSharedOrder::TimeoutNs());
 }
 
 Scheduler::~Scheduler() {
+    fence_hold->Stop(); // fences not written yet are dropped: the semaphore goes away
     if (recorder_thread.joinable()) {
         SyncRecording();
         recorder_thread.request_stop();
@@ -212,6 +215,38 @@ void Scheduler::WaitDeferredSignals() {
         UcCopy::WaitAsync();
         std::this_thread::yield();
     }
+}
+
+FenceToken Scheduler::AnnounceFence(u64 shared_tick) {
+    const int mode = UcSharedOrder::Mode();
+    u64 tick = 0;
+    if (shared_tick == 0) {
+        // No shared memory bound yet: nothing the GPU reads late.
+    } else if (mode >= 3) {
+        // The submission with the last command that uses shared memory (SharedFenceTick).
+        tick = shared_tick;
+    } else if (mode == 2) {
+        // Everything recorded before the fence, as on the console. Not the tick of the last
+        // shared binding: draws that reuse bound buffers do not pass through the binding code.
+        tick = CurrentTick();
+    } else if (mode == 1) {
+        // Only work that is already with the GPU: never waits for a submission.
+        tick = CurrentTick() - 1;
+    }
+    return fence_hold->Announce(tick, mode != 0, shared_tick);
+}
+
+void Scheduler::DrainHeldFences() {
+    if (fence_hold->Outstanding() == 0) {
+        return;
+    }
+    fence_hold->stats.drains.fetch_add(1, std::memory_order_relaxed);
+    if (HeldFencesNeedFlush()) {
+        Flush();
+    }
+    // Fences still behind host copies reach the queue through the recording thread.
+    KickRecording(true);
+    fence_hold->WaitEmpty(2 * fence_hold->TimeoutNs());
 }
 
 void Scheduler::WaitHostCopies() {

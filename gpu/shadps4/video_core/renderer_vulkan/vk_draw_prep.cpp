@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "ucport_threads.h"
+#include "ucport_draw_cost.h"
 #include "ucport_toggles.h"
 #include "common/thread.h"
 #include "video_core/amdgpu/liverpool.h"
@@ -196,9 +197,47 @@ void PrepareVertexInputs(const Shader::Info& vs, const Shader::Gcn::FetchShaderD
 
 } // namespace
 
+namespace {
+/// dw8port (UC_PREP_POOL): the command copy and the per-draw slots of
+/// finished submissions, reused by the next ones. Dynasty Warriors 8 submits ~1,700 draws per
+/// buffer: megabytes allocated, zeroed and freed per frame on the game's submit thread (fresh
+/// pages every time). A reused slot only needs its state back at Pending: every other field is
+/// read after the state says Ready, which a worker stores after writing them.
+struct PrepPool {
+    struct Entry {
+        std::vector<u32> commands;
+        std::unique_ptr<PreparedDraw[]> draws;
+        u32 capacity{};
+    };
+    std::mutex mutex;
+    std::vector<Entry> entries;
+};
+PrepPool& Pool() {
+    static PrepPool* const pool = new PrepPool; // never destroyed: submissions may outlive exit
+    return *pool;
+}
+constexpr size_t MaxPooled = 8;
+} // namespace
+
+DrawPreparation::Submission::~Submission() {
+    if (!pooled) {
+        return;
+    }
+    auto& pool = Pool();
+    std::scoped_lock lk{pool.mutex};
+    if (pool.entries.size() < MaxPooled) {
+        pool.entries.push_back({std::move(commands), std::move(draws), draws_capacity});
+    }
+}
+
 DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
     : pipeline_cache{pipeline_cache_} {
     worker_count = DefaultWorkerCount();
+    segment_draws = worker_count ? UcDrawCost::PrepSegment() : 0;
+    if (segment_draws) {
+        std::printf("GPU: draw preparation in segments of %u draws (UC_PREP_SEGMENT)\n",
+                    segment_draws);
+    }
     if (worker_count) {
         scanner = std::jthread([this](std::stop_token stop) { ScannerLoop(stop); });
     }
@@ -207,6 +246,13 @@ DrawPreparation::DrawPreparation(PipelineCache& pipeline_cache_)
     }
     std::printf("GPU: draw preparation workers: %u (+1 scanner, %u hardware threads)\n",
                 worker_count, UcThreads::Available());
+    if (UcDrawCost::LazyVertexRange() || UcDrawCost::FastIndexScan() || UcDrawCost::PrepPool()) {
+        std::printf("GPU: draw cost switches: lazy vertex range %d, fast index scan %d, "
+                    "preparation pool %d (UC_DRAW_COST / UC_LAZY_VERTEX_RANGE / "
+                    "UC_FAST_INDEX_SCAN / UC_PREP_POOL)\n",
+                    int(UcDrawCost::LazyVertexRange()), int(UcDrawCost::FastIndexScan()),
+                    int(UcDrawCost::PrepPool()));
+    }
 }
 
 DrawPreparation::~DrawPreparation() {
@@ -227,11 +273,79 @@ std::shared_ptr<DrawPreparation::Submission> DrawPreparation::Build(
         return {};
     }
     auto submission = std::make_shared<Submission>();
+    static const bool pooling = UcDrawCost::PrepPool();
+    PrepPool::Entry reused;
+    if (pooling) {
+        // The smallest entry whose command copy is large enough, else the largest (it grows).
+        auto& pool = Pool();
+        std::scoped_lock lk{pool.mutex};
+        auto best = pool.entries.end();
+        for (auto it = pool.entries.begin(); it != pool.entries.end(); ++it) {
+            if (best == pool.entries.end()) {
+                best = it;
+                continue;
+            }
+            const bool fits = it->commands.capacity() >= commands.size();
+            const bool best_fits = best->commands.capacity() >= commands.size();
+            if (fits != best_fits ? fits
+                                  : fits == (it->commands.capacity() < best->commands.capacity())) {
+                best = it;
+            }
+        }
+        if (best != pool.entries.end()) {
+            reused = std::move(*best);
+            pool.entries.erase(best);
+        }
+        submission->pooled = true;
+        submission->commands = std::move(reused.commands);
+    }
     submission->commands.assign(commands.begin(), commands.end());
+    // dw8port (UC_PREP_SEGMENT): the word offsets of every segment_draws-th draw packet. A
+    // segment starts at such a packet (so each holds a draw) and the last one ends where the
+    // packet walk ends: the segments cover exactly the packets a walk of the whole buffer sees.
+    std::vector<std::pair<u32, u32>> starts; // word, first draw
+    const u32* base = submission->commands.data();
+    u32 walked_end = 0;
     ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
+        if (segment_draws) {
+            const u32 at = static_cast<u32>(reinterpret_cast<const u32*>(header) - base);
+            if (IsDirectDraw(header->type3.opcode) && submission->num_draws != 0 &&
+                submission->num_draws % segment_draws == 0) {
+                starts.emplace_back(at, submission->num_draws);
+            }
+            walked_end = at + header->type3.NumWords() + 1;
+        }
         submission->num_draws += IsDirectDraw(header->type3.opcode);
     });
-    submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
+    if (reused.draws && reused.capacity >= submission->num_draws) {
+        submission->draws = std::move(reused.draws);
+        submission->draws_capacity = reused.capacity;
+        for (u32 i = 0; i < submission->num_draws; ++i) {
+            // (draw_cost2: the counts and the vertex flag too, so that a slot never shows the
+            // previous submission's stages or vertex inputs, whose memory is freed, even to
+            // a reader that looked before the state.)
+            auto& draw = submission->draws[i];
+            draw.num_stages = 0;
+            draw.vertex.valid = false;
+            draw.state.store(PreparedDraw::Pending, std::memory_order_relaxed);
+        }
+    } else {
+        submission->draws = std::make_unique<PreparedDraw[]>(submission->num_draws);
+        submission->draws_capacity = submission->num_draws;
+    }
+    if (!starts.empty()) {
+        submission->num_segments = static_cast<u32>(starts.size()) + 1;
+        submission->segments = std::make_unique<Segment[]>(submission->num_segments);
+        for (u32 i = 0; i < submission->num_segments; ++i) {
+            auto& segment = submission->segments[i];
+            segment.begin_word = i ? starts[i - 1].first : 0;
+            segment.first_draw = i ? starts[i - 1].second : 0;
+            segment.end_word = i < starts.size() ? starts[i].first : walked_end;
+            segment.num_draws =
+                (i < starts.size() ? starts[i].second : submission->num_draws) -
+                segment.first_draw;
+        }
+    }
     return submission;
 }
 
@@ -252,6 +366,9 @@ void DrawPreparation::BeginSubmission(u64 seq, const AmdGpu::Regs& regs, u64 reg
     current.reset();
     if (!Enabled()) {
         return;
+    }
+    if (segment_draws) {
+        gpu_draw.store(0, std::memory_order_relaxed);
     }
     gpu_seq.store(seq, std::memory_order_release);
     std::scoped_lock lk{mutex};
@@ -298,6 +415,9 @@ const PreparedDraw* DrawPreparation::NextDraw() {
         return nullptr;
     }
     const PreparedDraw* draw = &current->draws[current_draw++];
+    if (segment_draws) {
+        gpu_draw.store(current_draw, std::memory_order_relaxed);
+    }
     if (UcToggle::Disabled(UcToggle::DrawPreparation)) {
         return nullptr;
     }
@@ -364,11 +484,79 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         }
         submission->start_checksum = checksum;
         dirty.Clear();
-        ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
-            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum, &dirty);
-        });
+        // UC_PREP_SEGMENT_VERIFY=1 (diagnostic): the segmented scan against a plain one.
+        static const bool verify = [] {
+            const char* env = std::getenv("UC_PREP_SEGMENT_VERIFY");
+            return env && env[0] == '1';
+        }();
+        std::unique_ptr<AmdGpu::Regs> verify_start;
+        if (verify && submission->num_segments) {
+            verify_start = std::make_unique<AmdGpu::Regs>(*regs);
+        }
+        if (submission->num_segments) {
+            // dw8port (UC_PREP_SEGMENT): segment by segment, each published as soon as it is
+            // scanned; the buffer's own delta (the union, values at the end) as before.
+            AmdGpu::RegDirty segment_dirty;
+            for (u32 i = 0; i < submission->num_segments; ++i) {
+                auto& segment = submission->segments[i];
+                segment.start_checksum = checksum;
+                if (verify) {
+                    segment.start_regs_hash =
+                        XXH3_64bits(regs->reg_array.data(), regs->reg_array.size() * sizeof(u32));
+                }
+                segment_dirty.Clear();
+                ForEachPacket(std::span<const u32>{submission->commands}.subspan(
+                                  segment.begin_word, segment.end_word - segment.begin_word),
+                              [&](const AmdGpu::PM4Header* header) {
+                                  AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(
+                                      *regs, header, checksum, &segment_dirty);
+                              });
+                segment.delta.Capture(*regs, segment_dirty);
+                dirty.blocks |= segment_dirty.blocks;
+                dirty.reset |= segment_dirty.reset;
+                {
+                    std::scoped_lock lk{mutex};
+                    segment.scanned.store(true, std::memory_order_release);
+                }
+                cv.notify_all();
+            }
+        } else {
+            ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
+                AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum, &dirty);
+            });
+        }
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
+        if (verify_start) {
+            static u64 checked = 0, bad_walk = 0, bad_deltas = 0, bad_whole = 0;
+            const size_t bytes = regs->reg_array.size() * sizeof(u32);
+            auto plain = std::make_unique<AmdGpu::Regs>(*verify_start);
+            u64 plain_checksum = submission->start_checksum;
+            ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
+                AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*plain, header, plain_checksum);
+            });
+            bad_walk += plain_checksum != checksum ||
+                        std::memcmp(plain->reg_array.data(), regs->reg_array.data(), bytes) != 0;
+            *plain = *verify_start;
+            for (u32 i = 0; i < submission->num_segments; ++i) {
+                submission->segments[i].delta.Apply(*plain);
+            }
+            bad_deltas += std::memcmp(plain->reg_array.data(), regs->reg_array.data(), bytes) != 0;
+            *plain = *verify_start;
+            submission->delta.Apply(*plain);
+            bad_whole += std::memcmp(plain->reg_array.data(), regs->reg_array.data(), bytes) != 0;
+            if ((++checked & 511) == 0) {
+                std::printf("Draw preparation segments: %llu buffers verified; mismatches: walk "
+                            "%llu, segment deltas %llu, buffer delta %llu; workers started %llu "
+                            "segments, %llu with registers differing from the scanner's\n",
+                            static_cast<unsigned long long>(checked),
+                            static_cast<unsigned long long>(bad_walk),
+                            static_cast<unsigned long long>(bad_deltas),
+                            static_cast<unsigned long long>(bad_whole),
+                            static_cast<unsigned long long>(verify_segments.load()),
+                            static_cast<unsigned long long>(verify_state_mismatches.load()));
+            }
+        }
         {
             std::scoped_lock lk{mutex};
             submission->scanned.store(true, std::memory_order_release);
@@ -384,6 +572,15 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     auto regs = std::make_unique<AmdGpu::Regs>();
     constexpr u64 NoPosition = ~0ull;
     u64 position = NoPosition; ///< `regs` holds the state at the start of this buffer
+    // dw8port (UC_PREP_SEGMENT): ... or at the start of this segment of it (0: its start).
+    u32 position_segment = 0;
+    constexpr u32 WholeBuffer = ~0u;
+    u32 target_segment = WholeBuffer;
+    struct PathStep {
+        std::shared_ptr<Submission> submission;
+        u32 first, last; ///< segment deltas [first, last); WholeBuffer: the buffer's delta
+    };
+    std::vector<PathStep> segment_path;
     PipelineSelection sel{};
     sel.regs = regs.get();
     PrepWorker prep_worker{};
@@ -395,9 +592,31 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
     const auto claimable = [&]() -> std::shared_ptr<Submission> {
         const u64 gpu = gpu_seq.load(std::memory_order_acquire);
         for (const auto& submission : submissions) {
+            if (submission->num_segments) {
+                // dw8port (UC_PREP_SEGMENT): the first scanned, unclaimed segment the GPU
+                // thread has not passed. Segments are scanned in order.
+                if (submission->seq < gpu || submission->seq < tail_seq) {
+                    continue;
+                }
+                const u32 passed =
+                    submission->seq == gpu ? gpu_draw.load(std::memory_order_relaxed) : 0;
+                for (u32 i = 0; i < submission->num_segments; ++i) {
+                    auto& segment = submission->segments[i];
+                    if (!segment.scanned.load(std::memory_order_acquire)) {
+                        return {};
+                    }
+                    if (!segment.claimed.load(std::memory_order_relaxed) &&
+                        segment.first_draw + segment.num_draws > passed) {
+                        target_segment = i;
+                        return submission;
+                    }
+                }
+                continue;
+            }
             if (submission->seq >= gpu && submission->seq >= tail_seq &&
                 submission->scanned.load(std::memory_order_acquire) &&
                 !submission->claimed.load(std::memory_order_relaxed)) {
+                target_segment = WholeBuffer;
                 return submission;
             }
         }
@@ -416,29 +635,97 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             if (stop.stop_requested() || !target) {
                 return;
             }
-            target->claimed.store(true, std::memory_order_relaxed);
+            const bool segmented = target_segment != WholeBuffer;
+            if (segmented) {
+                target->segments[target_segment].claimed.store(true, std::memory_order_relaxed);
+            } else {
+                target->claimed.store(true, std::memory_order_relaxed);
+            }
             // Buffers between this worker's state and the target: their deltas. A position
             // already collected (or past the target) restarts from the queue's tail state.
-            if (position == NoPosition || position < tail_seq || position > target->seq) {
+            if (position == NoPosition || position < tail_seq || position > target->seq ||
+                (position == target->seq && position_segment != 0 &&
+                 (!segmented || position_segment > target_segment))) {
                 *regs = *tail_regs;
                 position = tail_seq;
+                position_segment = 0;
             }
             const u64 front = submissions.front()->seq;
             path.clear();
-            for (u64 seq = position; seq < target->seq; ++seq) {
-                path.push_back(submissions[seq - front]);
+            segment_path.clear();
+            if (!segment_draws) {
+                for (u64 seq = position; seq < target->seq; ++seq) {
+                    path.push_back(submissions[seq - front]);
+                }
+            } else {
+                // dw8port (UC_PREP_SEGMENT): the rest of the buffer the state is inside of,
+                // whole buffers up to the target, then the target's segments before the
+                // claimed one. All of them are scanned: the scanner works in order.
+                u32 from = position_segment;
+                for (u64 seq = position; seq < target->seq; ++seq) {
+                    const auto& step = submissions[seq - front];
+                    segment_path.push_back(
+                        {step, from ? from : WholeBuffer, from ? step->num_segments : WholeBuffer});
+                    from = 0;
+                }
+                if (segmented && target_segment > from) {
+                    segment_path.push_back({target, from, target_segment});
+                }
             }
         }
         for (const auto& step : path) {
             step->delta.Apply(*regs);
         }
         path.clear();
-        u64 checksum = target->start_checksum;
-        u32 ordinal = 0;
+        for (const auto& step : segment_path) {
+            if (step.first == WholeBuffer) {
+                step.submission->delta.Apply(*regs);
+            } else {
+                for (u32 i = step.first; i < step.last; ++i) {
+                    step.submission->segments[i].delta.Apply(*regs);
+                }
+            }
+        }
+        segment_path.clear();
+        Segment* const segment =
+            target_segment != WholeBuffer ? &target->segments[target_segment] : nullptr;
+        u64 checksum = segment ? segment->start_checksum : target->start_checksum;
+        u32 ordinal = segment ? segment->first_draw : 0;
+        if (segment) {
+            // UC_PREP_SEGMENT_VERIFY=1: the registers this worker reached the segment with
+            // (through the deltas) against the scanner's. The GPU thread cannot check this:
+            // its checksum covers the packets, not the worker's register copy. A mismatch
+            // leaves the segment unprepared.
+            static const bool verify = [] {
+                const char* env = std::getenv("UC_PREP_SEGMENT_VERIFY");
+                return env && env[0] == '1';
+            }();
+            if (verify) {
+                verify_segments.fetch_add(1, std::memory_order_relaxed);
+                if (XXH3_64bits(regs->reg_array.data(), regs->reg_array.size() * sizeof(u32)) !=
+                    segment->start_regs_hash) {
+                    verify_state_mismatches.fetch_add(1, std::memory_order_relaxed);
+                    position = NoPosition; // restart from the queue's tail state next time
+                    position_segment = 0;
+                    continue;
+                }
+            }
+        }
         arena = FlatArena{};
-        ForEachPacket(target->commands, [&](const AmdGpu::PM4Header* header) {
+        const std::span<const u32> packets =
+            segment ? std::span<const u32>{target->commands}.subspan(
+                          segment->begin_word, segment->end_word - segment->begin_word)
+                    : std::span<const u32>{target->commands};
+        ForEachPacket(packets, [&](const AmdGpu::PM4Header* header) {
             AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum);
             if (!IsDirectDraw(header->type3.opcode)) {
+                return;
+            }
+            // dw8port (UC_PREP_SEGMENT): nor are the draws of this buffer the GPU thread has
+            // already taken (they stay Pending: it selected them itself).
+            if (segment_draws && target->seq == gpu_seq.load(std::memory_order_acquire) &&
+                ordinal < gpu_draw.load(std::memory_order_relaxed)) {
+                ++ordinal;
                 return;
             }
             // Past the GPU thread the draws are no longer worth preparing.
@@ -478,8 +765,19 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
             ++ordinal;
         });
         // The arena's chunks live as long as the submission.
-        target->flat_chunks = std::move(arena.chunks);
-        position = target->seq + 1;
+        if (segment) {
+            segment->flat_chunks = std::move(arena.chunks);
+            position = target->seq;
+            position_segment = target_segment + 1;
+            if (position_segment == target->num_segments) {
+                ++position;
+                position_segment = 0;
+            }
+        } else {
+            target->flat_chunks = std::move(arena.chunks);
+            position = target->seq + 1;
+            position_segment = 0;
+        }
     }
 }
 

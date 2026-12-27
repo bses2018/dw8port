@@ -13,6 +13,7 @@
 #include "ucport_copy.h"
 #include "ucport_toggles.h"
 #include "ucport_sampler.h"
+#include "ucport_frame_timeline.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
 
@@ -141,6 +142,8 @@ void Liverpool::Process(std::stop_token stoken) {
         VideoCore::StartCapture();
 
         curr_qid = -1;
+        // UC_DRAW_PROFILE: this round handles submissions or a SubmitDone (not only a flip).
+        bool timeline_work = false;
 
         while (num_submits || num_commands) {
             ProcessCommands();
@@ -158,6 +161,7 @@ void Liverpool::Process(std::stop_token stoken) {
                 task = queue.submits.front();
             }
             task.resume();
+            timeline_work = true;
 
             if (task.done()) {
                 task.destroy();
@@ -172,6 +176,7 @@ void Liverpool::Process(std::stop_token stoken) {
         }
 
         if (submit_done) {
+            timeline_work = true;
             VideoCore::EndCapture();
             if (rasterizer) {
                 rasterizer->OnSubmit();
@@ -190,12 +195,25 @@ void Liverpool::Process(std::stop_token stoken) {
         if (rasterizer) {
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
             rasterizer->WaitDeferredSignals();
+            // dw8port (UC_SHARED_ORDER): nothing is left to decode, and a fence the game may
+            // be waiting for is held until work that is still unsubmitted has run: submit it.
+            // The game may free a label's memory once the GPU is idle, so idle is not
+            // signalled before the held fences are written (UC_SHARED_ORDER_IDLE=0: only
+            // submits).
+            if (UcSharedOrder::IdleDrain()) {
+                rasterizer->DrainHeldFences();
+            } else {
+                rasterizer->FlushHeldFences();
+            }
         }
         {
             std::scoped_lock lk{submit_mutex};
             if (num_submits == 0) {
                 work_retired = true;
             }
+        }
+        if (timeline_work) {
+            UcTimeline::Mark(UcTimeline::HostDone);
         }
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
     }
@@ -250,6 +268,7 @@ bool PipelinedOpcode(PM4ItOpcode opcode) {
 
 namespace {
 void SignalEop(const PM4CmdEventWriteEop& eop) {
+    UcTimeline::Mark(UcTimeline::Eop); // UC_DRAW_PROFILE
     eop.SignalFence(
         [](void* address, u64 data, u32 num_bytes) {
             auto* memory = Core::Memory::Instance();
@@ -274,6 +293,34 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
         const char* env = std::getenv("UC_ASYNC_FENCES");
         return env && env[0] == '1';
     }();
+    // dw8port (UC_SHARED_ORDER): the fence goes through the hold queue, in stream order, and
+    // is written once the GPU has finished the shared-memory work recorded before it.
+    if (const auto token = rasterizer.AnnounceFence(); !token.bypass) {
+        UcTimeline::Mark(UcTimeline::LabelRecorded); // UC_DRAW_PROFILE
+        VAddr address = 0;
+        u64 value = 0;
+        u32 num_bytes = 0;
+        if (const auto sel = eop.data_sel.Value(); sel == DataSelect::Data32Low) {
+            address = reinterpret_cast<VAddr>(eop.Address<u32>());
+            value = eop.DataDWord();
+            num_bytes = sizeof(u32);
+        } else if (sel == DataSelect::Data64) {
+            address = reinterpret_cast<VAddr>(eop.Address<u32>());
+            value = eop.DataQWord();
+            num_bytes = sizeof(u64);
+        }
+        auto deliver = [hold = rasterizer.FenceHold(), token, eop, address, value, num_bytes] {
+            hold->Deliver(token, [eop] { SignalEop(eop); }, address, value, num_bytes);
+        };
+        if (Vulkan::DrawPipe::OnStageB() && !UcToggle::Disabled(UcToggle::RecorderFences)) {
+            rasterizer.SignalAfterHostCopies(std::move(deliver));
+        } else {
+            rasterizer.WaitHostCopies();
+            rasterizer.WaitDeferredSignals();
+            deliver();
+        }
+        return;
+    }
     if (async_fences && !UcToggle::Disabled(UcToggle::AsyncFences)) {
         UcCopy::AfterCopies([eop] { SignalEop(eop); });
     } else if (Vulkan::DrawPipe::OnStageB() && !UcToggle::Disabled(UcToggle::RecorderFences)) {
@@ -311,6 +358,34 @@ void RunReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto sel = task.packet.data_sel.Value();
     const bool plain_value = sel == DataSelect::Data32Low ||
                              sel == DataSelect::Data64;
+    // dw8port (UC_SHARED_ORDER): as RunEventWriteEop. A GDS copy is recorded by this thread
+    // itself, so the fences held before it are written first.
+    if (sel == DataSelect::GdsMemStore) {
+        rasterizer.DrainHeldFences();
+    } else if (const auto token = rasterizer.AnnounceFence(); !token.bypass) {
+        auto deliver = [hold = rasterizer.FenceHold(), token, task, plain_value, sel] {
+            hold->Deliver(
+                token,
+                [task] {
+                    task.packet.SignalFence(
+                        [pipe_id = task.pipe_id] {
+                            Platform::IrqC::Instance()->Signal(
+                                static_cast<Platform::InterruptId>(pipe_id));
+                        },
+                        [](VAddr, u16, u16) {});
+                },
+                plain_value ? task.packet.Address<VAddr>() : 0, task.packet.DataQWord(),
+                !plain_value ? 0 : sel == DataSelect::Data64 ? sizeof(u64) : sizeof(u32));
+        };
+        if (Vulkan::DrawPipe::OnStageB() && !UcToggle::Disabled(UcToggle::RecorderFences)) {
+            rasterizer.SignalAfterHostCopies(std::move(deliver));
+        } else {
+            rasterizer.WaitHostCopies();
+            rasterizer.WaitDeferredSignals();
+            deliver();
+        }
+        return;
+    }
     if (plain_value && Vulkan::DrawPipe::OnStageB() &&
         !UcToggle::Disabled(UcToggle::RecorderFences)) {
         // The value is known now; the Vulkan recording thread writes it after the copies.
@@ -386,13 +461,24 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.WaitHostCopies();
     rasterizer.WaitDeferredSignals();
     rasterizer.ProcessDownloadImages();
-    event_eos.SignalFence([](void* address, u64 value, u32 num_bytes) {
+    const auto write_fence = [](void* address, u64 value, u32 num_bytes) {
         auto* memory = Core::Memory::Instance();
         UcWriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, UcWriteLog::Fence);
         if (!memory->TryWriteBacking(address, &value, num_bytes)) {
             memcpy(address, &value, num_bytes);
         }
-    });
+    };
+    // dw8port (UC_SHARED_ORDER): as RunEventWriteEop. A GDS store reads back on this thread:
+    // the fences held before it are written first.
+    if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
+        rasterizer.DrainHeldFences();
+    } else if (const auto token = rasterizer.AnnounceFence(); !token.bypass) {
+        rasterizer.FenceHold()->Deliver(
+            token, [eos = event_eos, write_fence] { eos.SignalFence(write_fence); },
+            reinterpret_cast<VAddr>(event_eos.Address()), event_eos.DataDWord(), sizeof(u32));
+        return;
+    }
+    event_eos.SignalFence(write_fence);
     if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
         ASSERT(event_eos.size == 1);
         rasterizer.Finish();
@@ -834,6 +920,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
+    UcTimeline::Mark(UcTimeline::HostWake); // UC_DRAW_PROFILE
     if (draw_prep) {
         draw_prep->BeginSubmission(seq, regs, gfx_reg_checksum);
         const u64 submitted = submit_times[seq % submit_times.size()].load(std::memory_order_relaxed);
@@ -1355,6 +1442,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::WaitRegMem: {
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                if (rasterizer) {
+                    rasterizer->NoteStreamSync(); // dw8port (UC_SHARED_ORDER=3)
+                }
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
                 // will write to the label when presentation is finished. So if
@@ -1384,6 +1474,19 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                         continue;
+                    }
+                    // dw8port (UC_SHARED_ORDER): a fence held for the GPU has happened in
+                    // stream order, as one still queued for the recording thread has (above).
+                    // Any other value may depend on the game seeing a held fence: its work
+                    // is submitted.
+                    if (rasterizer &&
+                        wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory) {
+                        if (u32 value;
+                            rasterizer->HeldFenceValue(wait_reg_mem->Address<VAddr>(), value) &&
+                            wait_reg_mem->TestValue(value)) {
+                            break;
+                        }
+                        rasterizer->FlushHeldFences();
                     }
                     YIELD_GFX();
                 }
@@ -1755,6 +1858,16 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             while (!wait_reg_mem->Test(regs.reg_array)) {
+                // dw8port (UC_SHARED_ORDER): as the graphics queue's WaitRegMem.
+                if (rasterizer &&
+                    wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory) {
+                    if (u32 value;
+                        rasterizer->HeldFenceValue(wait_reg_mem->Address<VAddr>(), value) &&
+                        wait_reg_mem->TestValue(value)) {
+                        break;
+                    }
+                    rasterizer->FlushHeldFences();
+                }
                 YIELD_ASC(vqid);
             }
             break;
@@ -1791,6 +1904,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
             if (rasterizer) {
                 rasterizer->ProcessDownloadImages();
+                rasterizer->DrainHeldFences(); // dw8port (UC_SHARED_ORDER): written in order
             }
             release_mem->SignalFence(
                 [pipe_id = queue.pipe_id] {
@@ -1864,7 +1978,10 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
     // The copy for the draw preparation workers is made before taking the queue lock, which
     // the GPU thread needs to pick up work.
     auto* draw_prep = rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
-    auto prep_submission = draw_prep ? draw_prep->Build(dcb) : nullptr;
+    auto prep_submission = [&] {
+        UcTimeline::Timed copy{UcTimeline::PrepCopy}; // UC_DRAW_PROFILE
+        return draw_prep ? draw_prep->Build(dcb) : nullptr;
+    }();
     {
         // Numbering, enqueueing and queueing under one lock keep the three orders identical.
         std::scoped_lock lock{queue.m_access};

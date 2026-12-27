@@ -1,0 +1,29 @@
+FSR 3.1 frame generation: retire each frame's constant buffers
+
+Every compute pass takes a new constant buffer and descriptor set, but the frame generation never
+told the bridge that a frame began or was done, so all of them were kept until shutdown: about
+2 MiB of graphics memory per generated frame at 4K. Calls the bridge's begin / retire as the upscaler does.
+
+diff --git a/src/ffx_vk_fsr3_3_1_6_framegen.cpp b/src/ffx_vk_fsr3_3_1_6_framegen.cpp
+index 9636cec..9c777d7 100644
+--- a/src/ffx_vk_fsr3_3_1_6_framegen.cpp
++++ b/src/ffx_vk_fsr3_3_1_6_framegen.cpp
+@@ -463,6 +463,10 @@ ffxVkFsr3_3_1_6FrameGenerationContextRecordPrepare(
+         !valid_image(info->depth, VK_FORMAT_R32_SFLOAT, info->renderWidth, info->renderHeight, false) ||
+         !valid_motion_image(info->motionVectors, info->renderWidth, info->renderHeight))
+         return FFX_VK_FSR3_3_1_6_FRAMEGEN_ERROR_INVALID_ARGUMENT;
++    /* ucport: constant buffers and descriptor sets are tagged with this frame,
++     * so that retiring it can free them. Untagged ones are kept until the
++     * context goes: about 2 MiB of graphics memory for every generated frame. */
++    ffxVkFsr3_3_1_5BridgeBeginFrame(context->bridge, info->frameId);
+     if (!context->initialized) {
+         const OwnedSharedImage shared[] = {
+             context->opticalFlowVector, context->opticalFlowScd, context->dilatedDepth,
+@@ -676,6 +680,7 @@ ffxVkFsr3_3_1_6FrameGenerationContextRetireFrame(
+             ++retained;
+         }
+     }
++    ffxVkFsr3_3_1_5BridgeRetireFrame(context->bridge, completedFrameId);
+     return FFX_VK_FSR3_3_1_6_FRAMEGEN_OK;
+ }
+ 

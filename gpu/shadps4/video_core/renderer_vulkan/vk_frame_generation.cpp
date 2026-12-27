@@ -2,6 +2,7 @@
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -10,6 +11,7 @@
 #include <vk_mem_alloc.h>
 
 #include "ucport_settings.h"
+#include "ucport_toggles.h"
 #include "ffx_vk_fsr3_3_1_5_bridge.h"
 #include "video_core/host_shaders/frame_gen_inputs_comp.h"
 #include "video_core/host_shaders/frame_gen_ui_comp.h"
@@ -94,6 +96,8 @@ FrameGenerator::FrameGenerator(const Instance& instance_, Scheduler& scheduler_)
     if (const char* env = std::getenv("UC_DEPTH_INVERTED")) {
         depth_inverted = env[0] == '1';
     }
+    // dw8port: the setting stays as the player chose it; Provider() picks what can run.
+    seen_setting = settings.frame_gen;
     if (settings.frame_gen == UcSettings::FrameGenDlss && dlss_max < 1) {
         const Dlss* dlss = Dlss::Get();
         std::printf("Frame generation: DLSS Frame Generation unavailable (%s); using FSR 3.1\n",
@@ -102,12 +106,11 @@ FrameGenerator::FrameGenerator(const Instance& instance_, Scheduler& scheduler_)
                                          : "GeForce RTX 40 or newer, nvngx_dlssg.dll and a "
                                            "current driver are needed");
         settings.frame_gen_problem = "DLSS Frame Generation needs a GeForce RTX 40 or newer";
-        settings.frame_gen = UcSettings::FrameGenFsr3;
     }
-    if (settings.frame_gen != UcSettings::FrameGenOff) {
-        const int max = settings.frame_gen == UcSettings::FrameGenDlss ? dlss_max + 1 : 2;
+    if (const int provider = Provider(); provider != UcSettings::FrameGenOff) {
+        const int max = provider == UcSettings::FrameGenDlss ? dlss_max + 1 : 2;
         std::printf("Frame generation: %s, %dx\n",
-                    settings.frame_gen == UcSettings::FrameGenDlss ? "DLSS" : "FSR 3.1",
+                    provider == UcSettings::FrameGenDlss ? "DLSS" : "FSR 3.1",
                     std::min(settings.frame_gen_multiplier.load(), max));
     }
 }
@@ -120,7 +123,38 @@ FrameGenerator::~FrameGenerator() {
 }
 
 bool FrameGenerator::Wanted() const {
-    return UcSettings::Get().frame_gen != UcSettings::FrameGenOff;
+    return Provider() != UcSettings::FrameGenOff;
+}
+
+int FrameGenerator::Provider() const {
+    auto& settings = UcSettings::Get();
+    const int setting = settings.frame_gen;
+    if (setting != seen_setting) {
+        // A change in the menu tries a failed provider again.
+        seen_setting = setting;
+        fsr3_failed = dlss_failed = false;
+        settings.frame_gen_problem =
+            setting == UcSettings::FrameGenDlss && DlssMaxCount() < 1
+                ? "DLSS Frame Generation needs a GeForce RTX 40 or newer"
+                : nullptr;
+        // dw8port: without compute derivatives FSR 3.1's shaders cannot be created.
+        if (setting != UcSettings::FrameGenOff && !instance.IsFsr3FrameGenSupported()) {
+            fsr3_failed = true;
+            if (setting == UcSettings::FrameGenFsr3 || DlssMaxCount() < 1) {
+                settings.frame_gen_problem = "the graphics driver lacks "
+                                             "VK_KHR_compute_shader_derivatives (update it)";
+                std::printf("Frame generation: off, %s\n", settings.frame_gen_problem.load());
+            }
+        }
+    }
+    int provider = setting;
+    if (provider == UcSettings::FrameGenDlss && (dlss_failed || DlssMaxCount() < 1)) {
+        provider = UcSettings::FrameGenFsr3;
+    }
+    if (provider == UcSettings::FrameGenFsr3 && fsr3_failed) {
+        provider = UcSettings::FrameGenOff;
+    }
+    return provider;
 }
 
 void FrameGenerator::CreatePipeline() {
@@ -158,18 +192,20 @@ void FrameGenerator::CreatePipeline() {
     };
     pipeline = compute(FRAME_GEN_INPUTS_COMP, *pipeline_layout);
     // The UI over generated frames: the generated frame (storage), the frame and the frame
-    // without UI (sampled).
-    const std::array<vk::DescriptorSetLayoutBinding, 3> ui_bindings{{
+    // without UI (sampled); dw8port: the labels over the enemies (storage buffer).
+    const std::array<vk::DescriptorSetLayoutBinding, 4> ui_bindings{{
         {0, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
         {1, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
         {2, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+        {3, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
     }};
     ui_desc_layout = Check(device.createDescriptorSetLayoutUnique({
         .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
         .bindingCount = u32(ui_bindings.size()),
         .pBindings = ui_bindings.data(),
     }));
-    const vk::PushConstantRange ui_push{vk::ShaderStageFlagBits::eCompute, 0, 2 * sizeof(s32)};
+    const vk::PushConstantRange ui_push{vk::ShaderStageFlagBits::eCompute, 0,
+                                        4 * sizeof(s32) + sizeof(float)};
     ui_pipeline_layout = Check(device.createPipelineLayoutUnique({
         .setLayoutCount = 1,
         .pSetLayouts = &*ui_desc_layout,
@@ -177,6 +213,45 @@ void FrameGenerator::CreatePipeline() {
         .pPushConstantRanges = &ui_push,
     }));
     ui_pipeline = compute(FRAME_GEN_UI_COMP, *ui_pipeline_layout);
+    static_assert(sizeof(LabelData) == LabelShifts * 8 + LabelTiles && sizeof(LabelData) <= 65536);
+    label_data = std::make_unique<LabelData>();
+    label_buffer = std::make_unique<VideoCore::Buffer>(instance, 0, sizeof(LabelData),
+                                                       VideoCore::MemoryType::DeviceLocal);
+}
+
+UiLabels::Tracker* FrameGenerator::Labels() {
+    // Toggle 1 << 28 (test): the HUD as before, labels included.
+    if (!hudless_captured || !captured || !capture_motion_valid || !label_width ||
+        !hudless_width || UcToggle::Disabled(1u << 28) || !Wanted()) {
+        return nullptr;
+    }
+    return &labels;
+}
+
+void FrameGenerator::Skip() {
+    captured = hudless_captured = false;
+    label_cameras.valid = false;
+    labels.Clear();
+    reset = true;
+}
+
+void FrameGenerator::ReportLabels() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - label_report < std::chrono::seconds(10)) {
+        return;
+    }
+    label_report = now;
+    const auto& s = labels.stats;
+    const auto& d = label_draws;
+    std::printf("Frame generation: names over the enemies: %u in %u frames, %u followed, %u "
+                "unclear, %u new; %.2f px beside the camera's movement on average, %.1f at most; "
+                "HUD draws %u read, not read: shape %u, vertex size %u, constants %u, indices %u, "
+                "vertices %u; %u near layers of the HUD\n",
+                s.labels, s.frames, s.matched, s.unclear, s.fresh,
+                s.residual / std::max(s.matched, 1u), s.worst, d[Used], d[NoShape], d[NoStride],
+                d[NoConstants], d[NoIndices], d[NoVertices], s.layers);
+    label_draws = {};
+    labels.stats = {};
 }
 
 void FrameGenerator::EnsureInputs(u32 w, u32 h) {
@@ -257,7 +332,16 @@ vk::ImageView FrameGenerator::BeginCapture(vk::CommandBuffer cmdbuf, vk::ImageVi
 }
 
 void FrameGenerator::EndCapture(vk::CommandBuffer cmdbuf, std::array<float, 2> jitter,
-                                bool motion_valid) {
+                                bool motion_valid, float near_plane, float far_plane,
+                                float fov) {
+    // dw8port: the game's camera where it is known and sane (FSR 3.1 rejects anything else).
+    const bool camera_ok = std::isfinite(near_plane) && std::isfinite(far_plane) &&
+                           std::isfinite(fov) && near_plane > 0.0f && far_plane > near_plane &&
+                           fov > 0.01f && fov < 3.1f;
+    camera_near = camera_ok ? near_plane : CameraNear;
+    camera_far = camera_ok ? far_plane : CameraFar;
+    camera_fov = camera_ok ? fov : CameraFov;
+    capture_motion_valid = motion_valid;
     std::array<vk::ImageMemoryBarrier2, 2> to_read{};
     for (u32 i = 0; i < 2; ++i) {
         to_read[i] = {
@@ -368,7 +452,35 @@ vk::ImageView FrameGenerator::Hudless(vk::Format format, vk::Extent2D& size) {
 
 void FrameGenerator::ComposeUi(vk::CommandBuffer cmdbuf, vk::ImageView color,
                                vk::ImageView hudless, const Output& output, u32 width,
-                               u32 height) {
+                               u32 height, float threshold, float back) {
+    // dw8port: the labels over the enemies: which tiles they cover and how far they are.
+    u32 tile = 8;
+    while (((width + tile - 1) / tile) * ((height + tile - 1) / tile) > LabelTiles) {
+        tile *= 2;
+    }
+    const u32 columns = (width + tile - 1) / tile, rows = (height + tile - 1) / tile;
+    const u32 bytes = (columns * rows + 3) & ~3u;
+    if (labels.Empty() ||
+        !labels.Tiles(back, float(width), float(height), tile, columns, rows,
+                      std::span{label_data->tiles}.first(bytes), label_data->shifts)) {
+        tile = 0;
+    } else {
+        vk::BufferMemoryBarrier2 turn{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .buffer = label_buffer->Handle(),
+            .size = VK_WHOLE_SIZE,
+        };
+        cmdbuf.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &turn});
+        cmdbuf.updateBuffer(label_buffer->Handle(), 0, sizeof(label_data->shifts) + bytes,
+                            label_data.get());
+        std::swap(turn.srcStageMask, turn.dstStageMask);
+        turn.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+        turn.dstAccessMask = vk::AccessFlagBits2::eShaderRead;
+        cmdbuf.pipelineBarrier2({.bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &turn});
+    }
     const vk::ImageMemoryBarrier2 written{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
         .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
@@ -386,19 +498,26 @@ void FrameGenerator::ComposeUi(vk::CommandBuffer cmdbuf, vk::ImageView color,
                                              .imageLayout = vk::ImageLayout::eGeneral};
     const vk::DescriptorImageInfo hudless_info{.imageView = hudless,
                                                .imageLayout = vk::ImageLayout::eGeneral};
-    const std::array<vk::WriteDescriptorSet, 3> writes{{
+    const vk::DescriptorBufferInfo label_info{label_buffer->Handle(), 0, VK_WHOLE_SIZE};
+    const std::array<vk::WriteDescriptorSet, 4> writes{{
         {.dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage,
          .pImageInfo = &output_info},
         {.dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,
          .pImageInfo = &color_info},
         {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage,
          .pImageInfo = &hudless_info},
+        {.dstBinding = 3, .descriptorCount = 1,
+         .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &label_info},
     }};
-    const std::array<s32, 2> size{s32(width), s32(height)};
+    struct {
+        s32 width, height;
+        float threshold;
+        s32 tile, columns;
+    } const constants{s32(width), s32(height), threshold, s32(tile), s32(columns)};
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *ui_pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *ui_pipeline_layout, 0, writes);
-    cmdbuf.pushConstants(*ui_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(size),
-                         size.data());
+    cmdbuf.pushConstants(*ui_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                         sizeof(constants), &constants);
     cmdbuf.dispatch((width + 7) / 8, (height + 7) / 8, 1);
 }
 
@@ -412,7 +531,8 @@ void FrameGenerator::DumpIfRequested(vk::CommandBuffer cmdbuf, vk::Image image, 
 u32 FrameGenerator::Generate(vk::CommandBuffer cmdbuf, vk::Image color, vk::ImageView color_view,
                              vk::ImageUsageFlags color_usage, vk::Image hudless,
                              vk::ImageView hudless_view, u32 width, u32 height,
-                             std::span<const Output> outputs) {
+                             std::span<const Output> outputs, vk::Format format,
+                             float max_luminance) {
     const auto now = std::chrono::steady_clock::now();
     float frame_ms = std::chrono::duration<float, std::milli>(now - last_generate).count();
     last_generate = now;
@@ -425,8 +545,13 @@ u32 FrameGenerator::Generate(vk::CommandBuffer cmdbuf, vk::Image color, vk::Imag
         fsr3_pending.pop_front();
     }
     const auto& settings = UcSettings::Get();
-    const int provider = settings.frame_gen;
-    const bool had_capture = captured;
+    // dw8port: float (HDR) frames go to FSR 3.1: the DLSS path here is for 8-bit frames.
+    const int provider = format != ColorFormat && Provider() == UcSettings::FrameGenDlss
+                             ? int(UcSettings::FrameGenFsr3)
+                             : Provider();
+    // dw8port: a frame whose camera was not found (split screen, a cut) has no motion vectors:
+    // nothing is generated for it.
+    const bool had_capture = captured && capture_motion_valid;
     captured = false;
     hudless_captured = false;
     if (provider != last_provider) {
@@ -445,8 +570,23 @@ u32 FrameGenerator::Generate(vk::CommandBuffer cmdbuf, vk::Image color, vk::Imag
         !height) {
         // A frame without the game's scene (menu, movie, loading): start over afterwards.
         reset = true;
+        labels.Clear();
+        label_cameras.valid = false;
         return 0;
     }
+    // dw8port: DLSS gets the picture without UI too and the UI goes on top here: placing it
+    // itself, it kept the labels over the enemies still like the rest of the HUD.
+    const bool own_ui = with_hudless && !UcToggle::Disabled(1u << 28);
+    if (own_ui != last_own_ui) {
+        last_own_ui = own_ui;
+        reset = true;
+    }
+    if (label_width != width || label_height != height) {
+        labels.Clear(); // measured in the old size
+        label_width = width;
+        label_height = height;
+    }
+    labels.Solve(label_cameras, float(width), float(height), reset);
     // The composed frame is read by compute (FSR 3.1) or NGX after the post pass wrote it.
     const vk::ImageMemoryBarrier2 color_ready{
         .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -488,16 +628,24 @@ u32 FrameGenerator::Generate(vk::CommandBuffer cmdbuf, vk::Image color, vk::Imag
                                          std::min<int>(DlssMaxCount(), int(used))));
         generated = GenerateDlss(cmdbuf, color, color_view, with_hudless ? hudless : vk::Image{},
                                  with_hudless ? hudless_view : vk::ImageView{}, width, height,
-                                 outputs, count, frame_ms);
+                                 outputs, count, frame_ms, own_ui);
     } else if (with_hudless) {
         // The picture without UI is interpolated, then this frame's UI goes on top.
-        generated = GenerateFsr3(cmdbuf, hudless, color_usage, width, height, outputs[0], frame_ms);
+        generated = GenerateFsr3(cmdbuf, hudless, color_usage, width, height, outputs[0], frame_ms,
+                                 format, max_luminance);
         if (generated) {
-            ComposeUi(cmdbuf, color_view, hudless_view, outputs[0], width, height);
+            // Both pictures went through the same passes: equal outside the UI, up to the
+            // rounding of 8-bit frames (float frames are equal exactly).
+            ComposeUi(cmdbuf, color_view, hudless_view, outputs[0], width, height,
+                      format == ColorFormat ? 1.5f / 255.0f : 1.0f / 4096.0f, 0.5f);
         }
     } else {
-        generated = GenerateFsr3(cmdbuf, color, color_usage, width, height, outputs[0], frame_ms);
+        generated = GenerateFsr3(cmdbuf, color, color_usage, width, height, outputs[0], frame_ms,
+                                 format, max_luminance);
     }
+    labels.Next(); // the next frame's past
+    label_cameras.valid = false;
+    ReportLabels();
     if (generated) {
         reset = false;
         // Presented after this submission: the writes go to the transfer that copies them.
@@ -531,11 +679,17 @@ void FrameGenerator::DestroyFsr3() {
 
 u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
                                  vk::ImageUsageFlags color_usage, u32 width, u32 height,
-                                 const Output& output, float frame_ms) {
-    if (fsr3 && (fsr3_width != width || fsr3_height != height ||
+                                 const Output& output, float frame_ms, vk::Format format,
+                                 float max_luminance) {
+    if (fsr3 && (fsr3_width != width || fsr3_height != height || fsr3_format != format ||
                  fsr3_render_width != input_width || fsr3_render_height != input_height)) {
         DestroyFsr3();
     }
+    // dw8port: float frames are linear with 1.0 = paper white: scRGB to FSR 3.1.
+    const bool linear = format != ColorFormat;
+    const auto transfer = linear ? FFX_VK_FSR3_3_1_6_FRAMEGEN_TRANSFER_SCRGB
+                                 : FFX_VK_FSR3_3_1_6_FRAMEGEN_TRANSFER_SRGB;
+    const float luminance = linear ? std::max(max_luminance, 80.0f) : 1.0f;
     if (!fsr3) {
         const FfxVkFsr3_3_1_6FrameGenerationCreateInfo create{
             .physicalDevice = instance.GetPhysicalDevice(),
@@ -544,7 +698,7 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
             .maxRenderHeight = input_height,
             .displayWidth = width,
             .displayHeight = height,
-            .colorFormat = static_cast<VkFormat>(ColorFormat),
+            .colorFormat = static_cast<VkFormat>(format),
         };
         if (ffxVkFsr3_3_1_6FrameGenerationContextCreate(&create, &fsr3) !=
             FFX_VK_FSR3_3_1_6_FRAMEGEN_OK) {
@@ -556,11 +710,15 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
         fsr3_height = height;
         fsr3_render_width = input_width;
         fsr3_render_height = input_height;
+        fsr3_format = format;
         reset = true;
         FfxVkFsr3_3_1_6FrameGenerationMemoryUsage usage{};
         ffxVkFsr3_3_1_6FrameGenerationContextGetMemoryUsage(fsr3, &usage);
-        std::printf("Frame generation: FSR 3.1 %ux%u (depth and motion %ux%u), %.1f MB\n", width,
-                    height, input_width, input_height, usage.totalUsageInBytes / 1e6);
+        std::printf("Frame generation: FSR 3.1 %ux%u %s (depth and motion %ux%u), %.1f MB; "
+                    "camera near %.1f far %.0f fov %.1f deg\n",
+                    width, height, linear ? "HDR" : "SDR", input_width, input_height,
+                    usage.totalUsageInBytes / 1e6, camera_near, camera_far,
+                    camera_fov * 57.29578f);
     }
     const auto image = [](vk::Image handle, vk::Format format, u32 w, u32 h,
                           vk::ImageUsageFlags usage) {
@@ -576,7 +734,7 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
     const u64 id = ++fsr3_frame_id;
     FfxVkFsr3_3_1_6FrameGenerationPrepareInfo prepare{
         .commandBuffer = cmdbuf,
-        .color = image(color, ColorFormat, width, height, color_usage),
+        .color = image(color, format, width, height, color_usage),
         .depth = image(depth_image, vk::Format::eR32Sfloat, input_width, input_height, InputUsage),
         .motionVectors =
             image(motion_image, vk::Format::eR16G16Sfloat, input_width, input_height, InputUsage),
@@ -588,12 +746,12 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
         .motionVectorScaleY = 1.0f,
         .frameTimeMilliseconds = frame_ms,
         .minLuminance = 0.0f,
-        .maxLuminance = 1.0f,
-        .transferFunction = FFX_VK_FSR3_3_1_6_FRAMEGEN_TRANSFER_SRGB,
-        .cameraNear = CameraNear,
-        .cameraFar = CameraFar,
+        .maxLuminance = luminance,
+        .transferFunction = transfer,
+        .cameraNear = camera_near,
+        .cameraFar = camera_far,
         .viewSpaceToMeters = 1.0f,
-        .cameraVerticalFovRadians = CameraFov,
+        .cameraVerticalFovRadians = camera_fov,
         .cameraPosition = {0.0f, 0.0f, 0.0f},
         .cameraUp = {0.0f, 1.0f, 0.0f},
         .cameraRight = {1.0f, 0.0f, 0.0f},
@@ -610,7 +768,7 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
     const FfxVkFsr3_3_1_6FrameGenerationDispatchInfo dispatch{
         .commandBuffer = cmdbuf,
         .color = prepare.color,
-        .output = image(output.image, ColorFormat, width, height,
+        .output = image(output.image, format, width, height,
                         InputUsage | vk::ImageUsageFlagBits::eTransferSrc),
         .distortionField = {},
         .displayWidth = width,
@@ -619,10 +777,10 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
         .cameraNear = prepare.cameraNear,
         .cameraFar = prepare.cameraFar,
         .viewSpaceToMeters = 1.0f,
-        .cameraVerticalFovRadians = CameraFov,
+        .cameraVerticalFovRadians = camera_fov,
         .minLuminance = 0.0f,
-        .maxLuminance = 1.0f,
-        .transferFunction = FFX_VK_FSR3_3_1_6_FRAMEGEN_TRANSFER_SRGB,
+        .maxLuminance = luminance,
+        .transferFunction = transfer,
         .frameId = id,
         .reset = prepare.reset,
     };
@@ -638,7 +796,8 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
 u32 FrameGenerator::GenerateDlss(vk::CommandBuffer cmdbuf, vk::Image color,
                                  vk::ImageView color_view, vk::Image hudless,
                                  vk::ImageView hudless_view, u32 width, u32 height,
-                                 std::span<const Output> outputs, u32 count, float frame_ms) {
+                                 std::span<const Output> outputs, u32 count, float frame_ms,
+                                 bool own_ui) {
     (void)frame_ms; // DLSS Frame Generation measures the time itself
     Dlss* dlss = Dlss::Get();
     if (!dlss || dlss->FrameGenMaxCount() < 1) {
@@ -663,21 +822,25 @@ u32 FrameGenerator::GenerateDlss(vk::CommandBuffer cmdbuf, vk::Image color,
     for (u32 index = 1; index <= count; ++index) {
         const bool ok = dlss->EvaluateFrameGen(
             cmdbuf, {
-                        .backbuffer = resource(color, color_view, ColorFormat, width, height),
+                        .backbuffer = own_ui ? resource(hudless, hudless_view, ColorFormat, width,
+                                                        height)
+                                             : resource(color, color_view, ColorFormat, width,
+                                                        height),
                         .depth = resource(depth_image, *depth_view, vk::Format::eR32Sfloat,
                                           input_width, input_height),
                         .motion = resource(motion_image, *motion_view, vk::Format::eR16G16Sfloat,
                                            input_width, input_height),
                         .output = resource(outputs[index - 1].image, outputs[index - 1].view,
                                            ColorFormat, width, height),
-                        .hudless = hudless ? resource(hudless, hudless_view, ColorFormat, width,
+                        .hudless = hudless && !own_ui
+                                       ? resource(hudless, hudless_view, ColorFormat, width,
                                                       height)
                                            : Dlss::Resource{},
                         .jitter_x = capture_jitter[0],
                         .jitter_y = capture_jitter[1],
-                        .camera_near = CameraNear,
-                        .camera_far = CameraFar,
-                        .camera_fov = CameraFov,
+                        .camera_near = camera_near,
+                        .camera_far = camera_far,
+                        .camera_fov = camera_fov,
                         .depth_inverted = depth_inverted,
                         .reset = reset,
                         .count = count,
@@ -688,6 +851,11 @@ u32 FrameGenerator::GenerateDlss(vk::CommandBuffer cmdbuf, vk::Image color,
             return 0;
         }
     }
+    for (u32 index = 1; own_ui && index <= count; ++index) {
+        // Frame `index` of `count`, the oldest first.
+        ComposeUi(cmdbuf, color_view, hudless_view, outputs[index - 1], width, height,
+                  1.5f / 255.0f, 1.0f - float(index) / float(count + 1));
+    }
     return count;
 }
 
@@ -696,8 +864,9 @@ void FrameGenerator::Fail(int provider, const char* reason) {
     std::printf("Frame generation: %s; %s\n", reason,
                 provider == UcSettings::FrameGenDlss ? "using FSR 3.1" : "off");
     settings.frame_gen_problem = reason;
-    settings.frame_gen =
-        provider == UcSettings::FrameGenDlss ? UcSettings::FrameGenFsr3 : UcSettings::FrameGenOff;
+    // dw8port: the setting is kept (it would be saved as off); the provider stays out until the
+    // setting changes (Provider()).
+    (provider == UcSettings::FrameGenDlss ? dlss_failed : fsr3_failed) = true;
     reset = true;
 }
 

@@ -16,10 +16,11 @@ inline bool IsFsr4(int upscaler) {
     return upscaler == UpscalerFsr4 || upscaler == UpscalerFsr411;
 }
 /// dw8port: anti-aliasing on the finished scene before the HUD (ucport_overlay "Anti-aliasing").
-/// TAA / FSR 3.1 / DLAA: temporal anti-aliasing of the HDR scene at native resolution (the
-/// upscaler machinery at the Native AA preset); they set `upscaler` (SyncAntiAliasing).
+/// TAA / FSR 3.1 / DLAA: temporal anti-aliasing of the HDR scene; they set `upscaler`
+/// (SyncAntiAliasing). FSR 3.1 and DLSS also upscale: `preset` (menu "Upscaling") draws the 3D
+/// scene below the output size; at Native AA they only anti-alias (DLSS is then DLAA).
 enum AntiAliasing : int { AaOff = 0, AaFxaa = 1, AaTaa = 2, AaFsr3 = 3, AaDlaa = 4, AaCount };
-enum Preset : int { NativeAA = 0, Quality, Balanced, Performance, UltraPerformance, PresetCount };
+enum Preset : int { NativeAA = 0, UltraQuality, Quality, Balanced, Performance, UltraPerformance, PresetCount };
 /// Frame generation (vk_frame_generation.h): frames generated between two of the game's.
 enum FrameGen : int { FrameGenOff = 0, FrameGenFsr3 = 1, FrameGenDlss = 2, FrameGenCount };
 enum DebugView : int { DebugNone = 0, DebugReactive = 1, DebugMotion = 2, DebugHair = 3, DebugViewCount };
@@ -77,8 +78,10 @@ inline constexpr int OutputDefault = 0; ///< 1920x1080, the game's own size (no 
 /// Frame rate caps (menu "Frame rate"), applied live by the present thread; 0 = unlocked.
 /// dw8port: the game's own frame rate (its speed is tied to frames: the rate is a game patch at
 /// start, tools/dw8_patches.py fps=); match the monitor's refresh rate.
-inline constexpr int FrameRates[] = {60, 90, 120, 144, 165, 240};
-inline constexpr int FrameRateCount = 6;
+inline constexpr int FrameRates[] = {30, 60, 90, 120, 144, 165, 240};
+inline constexpr int FrameRateCount = 7;
+/// The index of 60 FPS (the default): 30 is first for low-end PCs (the game's own 30 FPS step).
+inline constexpr int FrameRate60 = 1;
 /// dw8port: with G-Sync / VRR the game runs this many FPS below the chosen rate (no external cap).
 inline constexpr int VrrMargin = 3;
 /// Button glyphs drawn by the menu.
@@ -89,10 +92,13 @@ struct Values {
     std::atomic<int> preset{NativeAA};
     std::atomic<bool> sharpen{true};
     std::atomic<float> sharpness{0.3f};
+    /// dw8port: the same for DLSS, 0..1. Its own setting: DLSS 3.x+ no longer sharpens by itself,
+    /// so 0 is the picture it always had here (TemporalUpscaler::ExtraSharpen does it).
+    std::atomic<float> dlss_sharpness{0.0f};
     /// dw8port: depth of field strength, percent of the game's (0 = off; applied live).
     std::atomic<int> dof_strength{100};
     /// dw8port: forced anisotropic filtering: index into {game, 2x, 4x, 8x, 16x}; applied live.
-    /// Default 16x (user-tested 2026-10-21: clear gain on distant ground, finer textures).
+    /// Default 16x (tested: clear gain on distant ground, finer textures).
     std::atomic<int> anisotropy{4};
     /// dw8port: the scene camera's field of view in percent of the game's (live, a patch cave).
     std::atomic<int> fov{100};
@@ -107,7 +113,7 @@ struct Values {
     /// dw8port: strand hair anti-ghosting: the hair pipelines write a mask (needs an AA mode at
     /// start; its own shader cache folder); TAA blends less history there, FSR 3.1 gets it as its
     /// transparency mask, DLAA as its bias mask (bridge ABI 3). ini hair_aa, env UC_HAIR_AA.
-    std::atomic<bool> hair_aa{true}; // always on with temporal AA (user 2026-11-07); no menu row
+    std::atomic<bool> hair_aa{false}; // off for good; UC_HAIR_AA=1 only for tests
     /// dw8port: the mask value, 0..1 (1 = no history on hair at all). ini hair_aa_strength.
     std::atomic<float> hair_aa_strength{0.75f};
     std::atomic<int> frame_pacing{0};
@@ -116,7 +122,7 @@ struct Values {
     std::atomic<bool> hd_textures{true}; ///< dw8port: textures/hd (larger UI/model textures) ///< dw8port: 0 locked to the vblank, 1 variable (VRR)
     std::atomic<bool> jitter{true};
     std::atomic<bool> reactive{false};
-    std::atomic<bool> object_motion{false}; ///< dw8port: off by default (strand hair breaks up)
+    std::atomic<bool> object_motion{true};
     std::atomic<float> reactive_scale{1.0f};
     std::atomic<float> reactive_threshold{0.2f};
     std::atomic<float> reactive_max{0.9f};
@@ -124,6 +130,16 @@ struct Values {
     std::atomic<bool> show_fps{false};
     std::atomic<bool> vrr{false}; ///< dw8port: G-Sync / VRR (VrrMargin below the frame rate)
     std::atomic<bool> vsync{false}; ///< dw8port: V-Sync (Fifo presentation; off: Immediate)
+    /// dw8port: HDR output (ucport_hdr.h, vk_hdr.h). `hdr` applies at start (ini hdr, env
+    /// UC_HDR_OUTPUT); the rest live. Peak in nits, 0 = the display's (Windows); paper white in
+    /// nits (HUD, menus and SDR white); highlights 0..100 % (how far below SDR white the
+    /// extended curve starts); gamma 0 = show the SDR part like a 2.2 display, 1 = sRGB.
+    std::atomic<bool> hdr{false};
+    std::atomic<int> hdr_peak{0};
+    std::atomic<int> hdr_paper_white{200};
+    std::atomic<int> hdr_highlights{50};
+    std::atomic<int> hdr_gamma{0};
+    std::atomic<int> hdr_view{0}; ///< test view (not saved): 1 split, 2 brightness map, 3 layer
     /// Uncharted fixes: no depth of field (its mask pass is cleared, ucport_passes.h).
     std::atomic<bool> no_dof{false};
     /// The game's own render options (ucport_game.h, same order): false forces one off.
@@ -140,9 +156,10 @@ struct Values {
     /// Live resolution and preset changes (run.sh): 0 off by default (startup patch, fastest
     /// on the Steam Deck and older GPUs), -1 auto (strong discrete GPUs), 1 on. On restart.
     std::atomic<int> live_resolution{0};
-    std::atomic<int> frame_rate{0};          ///< index into FrameRates
+    std::atomic<int> frame_rate{FrameRate60}; ///< index into FrameRates
     std::atomic<bool> fullscreen{false};     ///< borderless, on the window's display
     std::atomic<int> button_icons{IconsAuto};
+    std::atomic<bool> menu_banner{true};     ///< dw8port: the start-up note naming the menu's keys
     std::atomic<bool> menu_backdrop{false};  ///< the collection's artwork behind the menu
     /// dw8port: the game's own Options > GRAPHICS and main menu > QUIT GAME entries
     /// (ucport_native_menu.h); boot.sh reads it, a change applies at the next launch.
@@ -165,16 +182,17 @@ struct Values {
     /// Startup settings for the explicit UC_RENDER_RES compatibility patch only.
     int startup_preset = NativeAA;
     int startup_upscaler = UpscalerFsr3;
-    bool startup_object_motion = false;
+    bool startup_object_motion = true;
     bool startup_hair_aa = true;
     bool startup_effects[EffectCount]{};
     int startup_model_lod = 0;
     int startup_output_res = OutputDefault;
     int startup_hud_layout = HudCentred;
     int startup_live_resolution = 0;
-    int startup_frame_rate = 0;
+    int startup_frame_rate = FrameRate60;
     bool startup_vrr = false;
     bool startup_vsync = false;
+    bool startup_hdr = false;
 };
 
 Values& Get();
@@ -195,11 +213,16 @@ unsigned StartupVblankHz();
 unsigned LiveFrameLimit();
 /// dw8port: the swapchain's present mode: UC_PRESENT_MODE, else Fifo with the V-Sync setting
 /// (as the game started), else Immediate.
+/// dw8port: whether this session tracks the characters' own motion: object_motion with an
+/// anti-aliasing mode, or frame generation, chosen at the start (UC_OBJECT_MOTION_FG=0: not for it).
+bool ObjectMotionAtStart();
 const char* PresentMode();
 /// Writes the file (menu changes).
 void Save();
 /// dw8port: the upscaler and preset that the anti-aliasing choice stands for (each frame).
 void SyncAntiAliasing();
+/// dw8port: whether the anti-aliasing choice can upscale (FSR 3.1, DLSS).
+bool UpscalingAvailable();
 const char* FrameGenName(int frame_gen);
 /// Uncharted fixes: re-reads no_dof and disabled_passes when the file changed (at most once a
 /// second; called each frame), so they can be edited while the game runs.

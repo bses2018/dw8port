@@ -159,4 +159,48 @@ int compat_cpu_times(int who, int64_t *user_us, int64_t *kernel_us) {
     *kernel_us = (int64_t)(((uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) / 10);
     return 0;
 }
+
+/* dw8port: keeps the game's own process priority. Tools such as Process Lasso (ProBalance) lower
+ * a busy process while other programs compete for the CPU, which is when the game needs it. Only
+ * this process, only its priority class (never High or Realtime). UC_PRIORITY=above_normal
+ * (default), normal, or off (left as Windows and other programs set it). */
+static DWORD wanted_priority;
+
+static int priority_rank(DWORD priority) {
+    switch (priority) {
+    case IDLE_PRIORITY_CLASS: return 0;
+    case BELOW_NORMAL_PRIORITY_CLASS: return 1;
+    case NORMAL_PRIORITY_CLASS: return 2;
+    case ABOVE_NORMAL_PRIORITY_CLASS: return 3;
+    default: return 4; /* high, realtime: somebody asked for it */
+    }
+}
+
+static DWORD WINAPI keep_priority_thread(void *unused) {
+    (void)unused;
+    unsigned times = 0;
+    for (;;) {
+        Sleep(1000);
+        const DWORD now = GetPriorityClass(GetCurrentProcess());
+        if (!now || priority_rank(now) >= priority_rank(wanted_priority)) continue;
+        if (!SetPriorityClass(GetCurrentProcess(), wanted_priority)) continue;
+        if (++times <= 5 || times % 60 == 0)
+            printf("Priority: lowered by another program, set back (%u times)\n", times);
+    }
+}
+
+void compat_keep_priority(void) {
+    const char *value = getenv("UC_PRIORITY");
+    if (value && !strcmp(value, "off")) return;
+    const int normal = value && !strcmp(value, "normal");
+    wanted_priority = normal ? NORMAL_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS;
+    const DWORD now = GetPriorityClass(GetCurrentProcess());
+    if (now && priority_rank(now) < priority_rank(wanted_priority))
+        SetPriorityClass(GetCurrentProcess(), wanted_priority);
+    printf("Priority: %s, kept while the game runs (UC_PRIORITY=off leaves it alone)\n",
+           normal ? "normal" : "above normal");
+    HANDLE thread = CreateThread(NULL, 64 * 1024, keep_priority_thread, NULL,
+                                 STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread) CloseHandle(thread);
+}
 #endif

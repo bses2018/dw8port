@@ -9,7 +9,7 @@
 #     bin/ucport_dlss.dll             the DLSS bridge (only if it was built; MIT + NVIDIA NGX code)
 #     scripts/*.py                    converts the player's eboot.bin at the first start (Python 3)
 #     python/                         python.org's embeddable Python, unmodified (runs scripts/ and tools/)
-#     pylibs/                         numpy and Pillow, the official PyPI wheels unpacked unmodified
+#     pylibs/                         numpy, Pillow and ncnn, the official PyPI wheels unpacked unmodified
 #                                     (for tools/graphics_tab.py: the native menu entries' pictures)
 #     tools/*.py                      the tools the launcher runs before a start (Python 3, standard
 #                                     library; graphics_tab.py also pylibs/), the save-backup tool and
@@ -19,12 +19,12 @@
 #
 # Never packaged: game files, NVIDIA's DLSS runtime (nvngx_*.dll: the launcher downloads it from
 # NVIDIA after the player accepts NVIDIA's license), FSR 4 assets, HD textures and the upscaler
-# that makes them (ncnn, the 4x-UltraSharp model: downloaded by tools/dw8_hd_textures.py on the
+# that makes them (the 4x-UltraSharp model and its ncnn program: downloaded by tools/dw8_hd_textures.py on the
 # player's PC after they agree; the textures are made there from the player's game files).
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 source ./msys2-env.sh
-version=${DW8_VERSION:-$(sed -n 's/^FILEVERSION \([0-9]*\),\([0-9]*\),\([0-9]*\),.*/\1.\2.\3/p' packaging/windows/dw8.rc)}
+version=${1:-${DW8_VERSION:-$(sed -n 's/^FILEVERSION \([0-9]*\),\([0-9]*\),\([0-9]*\),.*/\1.\2.\3/p' packaging/windows/dw8.rc)}}   # package.sh [version]
 for f in DynastyWarriors8.exe DW8Launcher.exe dw8-play.exe dw8-gpu-capabilities.exe; do
     [[ -f out/$f ]] || { echo "out/$f is missing: run bash build.sh first" >&2; exit 1; }
 done
@@ -69,15 +69,37 @@ player_tools=(
     dw8_achievements                                                # trophies -> achievements
     dw8_dlss                                                        # Install DLSS from NVIDIA
     dw8_mods linkdata_mod                                           # the MODS tab
-    dw8_save_backup                                                 # restore save backups
+    dw8_dlc                                                         # the DLC tab (with tools/dlc/)
+    dw8_save_backup dw8_pc_save                                     # restore save backups; import Steam saves
     dw8_hd_textures make_hd make_arrow_hd                           # Build HD textures (launcher)
     make_glyphs make_pads                                           # Xbox / Switch button glyphs
 )
 for tool in "${player_tools[@]}"; do cp "tools/$tool.py" "$dest/tools/"; done
 # Build HD textures: which textures to make and where they are in the game files (keys and
-# places only, no pictures). The upscaler itself (ncnn, the 4x-UltraSharp model) is never
+# places only, no pictures). The upscaler itself (the 4x-UltraSharp model and its ncnn program) is never
 # packaged: tools/dw8_hd_textures.py downloads it on the player's PC after they agree.
 cp tools/dw8_hd_recipe.json "$dest/tools/"
+# The DLC tab's outfit converter: our code and the two networks' weights (learned numbers, no
+# pictures or models of the game); it works on the player's own Steam and PS4 files. texconv is
+# Microsoft's DirectXTex release (MIT, signed by Microsoft), pinned and downloaded once.
+mkdir -p "$dest/tools/dlc"
+cp tools/dlc/*.py tools/dlc/base_costumes.json tools/dlc/outfit_{maps,normals}.{param,bin} "$dest/tools/dlc/"
+# The DLC page's Japanese voice import: our converter, built here from tools/voice/dw8_voice.c.
+bash packaging/windows/build_voice.sh
+mkdir -p "$dest/tools/voice"
+cp tools/voice/*.py out/dw8_voice.dll "$dest/tools/voice/"
+cp third_party/LibAtrac9/LICENSE "$dest/licenses/LibAtrac9-LICENSE.txt"
+sed -n '/^This software is available under 2 licenses/,/^\*\//p' third_party/stb/stb_vorbis.c > "$dest/licenses/stb_vorbis-LICENSE.txt"
+grep -q 'Copyright (c) 2017 Sean Barrett' "$dest/licenses/stb_vorbis-LICENSE.txt"
+texconv_sha256=dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06   # DirectXTex may2026
+mkdir -p refs/directxtex
+if [[ ! -f refs/directxtex/texconv.exe ]]; then
+    curl -fsSL -o refs/directxtex/texconv.exe.part https://github.com/microsoft/DirectXTex/releases/download/may2026/texconv.exe
+    mv refs/directxtex/texconv.exe.part refs/directxtex/texconv.exe
+fi
+echo "$texconv_sha256 *refs/directxtex/texconv.exe" | sha256sum -c --quiet - ||
+    { echo "refs/directxtex/texconv.exe does not match its pinned SHA-256: delete it and run again" >&2; exit 1; }
+cp refs/directxtex/texconv.exe "$dest/tools/dlc/"
 # Python for those tools: python.org's embeddable package (PSF license), shipped unmodified in
 # python/ so its files can be checked against python.org; the launcher uses it first. The zip
 # is downloaded once into refs/python and must match python.org's published SHA-256, and every
@@ -109,6 +131,7 @@ cp "$dest/python/LICENSE.txt" "$dest/licenses/Python-LICENSE.txt"
 # and each wheel's RECORD lists the SHA-256 of every file in it.
 wheels=(
     "pillow-13.0.0-cp315-cp315-win_amd64.whl d4737f50d23ddd11d6685faacbb9252887dde0bc7997127757247983d74399d6 https://files.pythonhosted.org/packages/44/05/fdb6a79aee10861165526b41b7b440e36ee1ff58613b2fbefe3acbf06d4f/pillow-13.0.0-cp315-cp315-win_amd64.whl"
+    "ncnn-1.0.20261020-cp315-cp315-win_amd64.whl 88b831ae1208a70cfbbc2003933619c65cd8ccca5dc6bd31872fe525ac29a975 https://files.pythonhosted.org/packages/2b/c8/f7205c358e860712d57a9d6ff96011ffcbca6166650b2807385fa3b8fc4f/ncnn-1.0.20261020-cp315-cp315-win_amd64.whl"
     "numpy-2.5.5-cp315-cp315-win_amd64.whl ae9cfe4e985139c5f2db69d4310de7348bd0abc02cfdc06991c4419065f6fdca https://files.pythonhosted.org/packages/5a/7e/a4c5b4b30dbab285b380130dbf780bccece06de020221491058ea2c66310/numpy-2.5.5-cp315-cp315-win_amd64.whl"
 )
 mkdir -p refs/wheels "$dest/pylibs"
@@ -130,7 +153,7 @@ pylibs_dir=$(cygpath -w "$PWD/$dest/pylibs")
 (cd / && "$OLDPWD/$dest/python/python.exe" -I -c "
 import sys
 sys.path.insert(0, sys.argv[1])
-import numpy, PIL, PIL.Image, PIL.ImageDraw, PIL.ImageFilter, PIL.ImageFont, PIL.DdsImagePlugin
+import ncnn, numpy, PIL, PIL.Image, PIL.ImageDraw, PIL.ImageFilter, PIL.ImageFont, PIL.DdsImagePlugin
 assert numpy.__file__.startswith(sys.argv[1]) and PIL.__file__.startswith(sys.argv[1]), (numpy.__file__, PIL.__file__)
 assert numpy.linalg.inv(numpy.eye(2)).trace() == 2          # numpy.libs' OpenBLAS loads
 PIL.ImageFont.core.freetype2_version                         # FreeType is in

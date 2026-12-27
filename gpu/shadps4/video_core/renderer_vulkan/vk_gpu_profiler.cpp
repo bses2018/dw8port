@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -29,11 +30,13 @@ GpuProfiler::GpuProfiler(const Instance& instance, Scheduler& scheduler_)
     for (auto& k : keys) {
         k.reserve(SliceQueries);
     }
+    switch_file = std::getenv("UC_GPU_PROFILE_FILE");
+    active = !switch_file;
     std::printf("GPU profile: on (timestamp period %.2f ns)\n", period_ns);
 }
 
 void GpuProfiler::WriteTimestamp(u64 key) {
-    if (used[slice] + 1 >= SliceQueries) {
+    if (!active || used[slice] + 1 >= SliceQueries) {
         return; // the frame's slice is full: the rest of the frame goes to the last label
     }
     // Outside render passes: radv_CmdWriteTimestamp2 crashed inside some. Marks sit where a
@@ -69,6 +72,17 @@ void GpuProfiler::BeginFrame() {
     keys[slice].clear();
     pending[slice] = false;
     Print();
+    if (switch_file && (++polls & 31) == 0) {
+        std::error_code ec;
+        const bool on = std::filesystem::exists(switch_file, ec);
+        if (on != active) {
+            active = on;
+            totals.clear();
+            frames = 0;
+            window = std::chrono::steady_clock::now();
+            std::printf("GPU profile: %s\n", on ? "measuring" : "stopped");
+        }
+    }
 }
 
 void GpuProfiler::Collect(u32 which) {

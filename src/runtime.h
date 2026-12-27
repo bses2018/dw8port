@@ -2,6 +2,7 @@
 #define UC_RUNTIME_H
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #ifdef _WIN32
 #include "compat_win.h"
 /* No signals on Windows: the exception handler resumes the thread in uc_longjmp
@@ -42,6 +43,20 @@ uintptr_t runtime_sema_resolve(const char *name);
 void runtime_sema_report(void);
 uintptr_t runtime_eventflag_resolve(const char *name);
 void runtime_eventflag_report(void);
+/* Job-queue rescue (runtime_jobqueue.c). set_if_waited sets bits only when a thread is queued on
+ * the flag, none of the bits is set and *nonzero (when given) is not 0, all under the flag lock:
+ * 1 set and released, 0 nobody waits, 2 already set, 3 *nonzero is 0, -1 not a live flag. */
+int runtime_eventflag_set_if_waited(void *handle, uint64_t bits, const uint32_t *nonzero);
+const char *runtime_eventflag_name(void *handle);
+/* Hang watch (runtime_hangwatch.c, UC_HANG_WATCH=1): wrap counts the game's flips (the function an
+ * import resolved to, or its counting stand-in); start runs the watch thread. */
+void runtime_eventflag_dump(FILE *out);
+uintptr_t runtime_hangwatch_wrap(const char *name, uintptr_t address);
+void runtime_hangwatch_start(void);
+int runtime_thread_finished(void *handle);
+uintptr_t runtime_jobqueue_yield_hook(void);
+void *runtime_image_base(void);
+uint64_t runtime_image_size(void);
 uintptr_t runtime_ult_resolve(const char *name);
 uintptr_t runtime_ngs2_resolve(const char *name);
 uintptr_t runtime_offline_resolve(const char *name);

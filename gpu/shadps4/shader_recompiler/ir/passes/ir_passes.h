@@ -25,6 +25,9 @@ void LowerPhisToRegsPass(IR::Program& program);
 void DeadCodeEliminationPass(IR::Program& program);
 /// ucport: exact integers from interpolated float varyings on GPUs without manual interpolation.
 void InterpolatedIntegerPass(IR::Program& program);
+/// ucport: from dw8xl-pc-port daa76bf (#19): FragCoord dither/parity maths on the raw raster
+/// coordinate (UC_FRAGCOORD_DITHER=1).
+void FragCoordDitherPass(IR::Program& program);
 void ConstantPropagationPass(IR::BlockList& program);
 void FlattenExtendedUserdataPass(IR::Program& program);
 void ReadLaneEliminationPass(IR::Program& program);

@@ -124,6 +124,23 @@ void SceneTargets::ResolveAll() {
         }
     }
 }
+void SceneTargets::Collect() {
+    bool freed = false;
+    for (auto it = entries.begin(); it != entries.end();) {
+        if (lookup(it->second->source, it->second->uid)) {
+            ++it;
+            continue;
+        }
+        tracked.erase(it->second->uid);
+        scheduler.DeferOperation([entry = std::move(it->second)] {});
+        it = entries.erase(it);
+        freed = true;
+    }
+    if (freed) {
+        recent = {};
+        ++generation; // remembered views (Rasterizer's texture sets)
+    }
+}
 void SceneTargets::NativeAccess(VideoCore::Image& image, vk::AccessFlags2 access) {
     if (copying || !image.scene_proxy) return; // most images never had a proxy
     constexpr auto writes = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eTransferWrite |
@@ -435,12 +452,25 @@ vk::ImageView SceneTargets::View(Entry& e, const VideoCore::Image& original,
     return result;
 }
 SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
-                                               const VideoCore::ImageViewInfo& info) {
+                                               const VideoCore::ImageViewInfo& info,
+                                               bool writes, bool feedback) {
     auto& original = *lookup(id, 0);
     auto& e = Get(id, info.range.base.level);
     const bool depth = original.info.props.is_depth;
-    const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
-                              : vk::ImageLayout::eColorAttachmentOptimal;
+    // dw8port, from dw8xl-pc-port 8bee08b (GPL-2.0): the heat haze of a fire samples the target it
+    // draws to, one draw at a time between the other particles. The draws after it stay in the
+    // feedback layout and in its render pass: going back was a second barrier and pass per haze.
+    static const bool keep_haze_pass = [] {
+        const char* env = std::getenv("UC_HAZE_PASS");
+        return !(env && env[0] == '0');
+    }();
+    const bool keep_feedback = keep_haze_pass && !depth &&
+                               instance.IsAttachmentFeedbackLoopLayoutSupported() &&
+                               e.layout == vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
+                               !UcToggle::Disabled(UcToggle::HazePassOff);
+    const auto layout = feedback || keep_feedback ? e.layout // set by FeedbackSample
+                        : depth  ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                                 : vk::ImageLayout::eColorAttachmentOptimal;
     // Consecutive draws can stay in the same render pass.
     if (e.layout != layout) {
         Transition(e, original.aspect_mask, layout,
@@ -449,10 +479,25 @@ SceneTargets::Target SceneTargets::Attachment(VideoCore::ImageId id,
             depth ? vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite
                   : vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite);
     }
-    e.state.ProxyWrite();
+    if (writes) e.state.ProxyWrite();
     auto attachment_info = info;
     attachment_info.is_storage = true; // include stencil in attachment views
     return {e.image, View(e, original, attachment_info), e.layout, e.image.image_ci.usage};
+}
+SceneTargets::Target SceneTargets::FeedbackSample(VideoCore::ImageId id,
+                                                  const VideoCore::ImageViewInfo& info) {
+    auto& original = *lookup(id, 0);
+    auto& e = Get(id, info.range.base.level);
+    const auto layout = instance.IsAttachmentFeedbackLoopLayoutSupported()
+                            ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+                            : vk::ImageLayout::eGeneral;
+    Transition(e, original.aspect_mask, layout,
+               vk::PipelineStageFlagBits2::eFragmentShader |
+                   vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+               vk::AccessFlagBits2::eShaderSampledRead |
+                   vk::AccessFlagBits2::eColorAttachmentRead |
+                   vk::AccessFlagBits2::eColorAttachmentWrite);
+    return {e.image, View(e, original, info), layout, e.image.image_ci.usage};
 }
 bool SceneTargets::ProxyCurrent(const VideoCore::Image& image, u32 level, u32 levels) const {
     if (copying || !image.scene_proxy || image.info.props.is_depth || levels != 1) {

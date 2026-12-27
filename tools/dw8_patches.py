@@ -25,6 +25,12 @@ Usage: python dw8_patches.py <converted out dir> <patches.bin> [render=WxH] [dis
                schedai sites of that mask out, for bisecting; bits in the notes above EV_CAVE)
                DEFAULT since 2026-12-22: with fps above 60, sched60e is on unless a scheduler / AI
                test token is given; nosched60e leaves it out (see fps_default_tokens)
+               2026-12-23 (notes above SCENE_DT_CAVE), evdt and evcap on by default:
+               galdt (gallery event viewer only: the playing scene's dt is the frame's dt every
+               frame, not the one sample latched at scene start); evdt (the same for every scene,
+               in stage too)
+               evcap (2026-12-24, notes above CAP_FLAG): the port can switch the logic to exactly 60 FPS
+               while a cutscene plays (it slows its vblank to 60 Hz at the same time)
   hud=centred|stretched  with scene=WxH of another aspect than 16:9: Hor+ projection and the HUD
                layout centred in a 16:9 area or stretched (tools/dw8_ultrawide.py)
 Every patch checks the original bytes in the converted image (boot.bin) first and refuses to
@@ -215,7 +221,7 @@ FPS_DATA = 0x1122000                # +0 real vsync, +4 accumulator, +8 float dt
 FPS_TICK = 0x1122040                # the per-frame hook
 FPS_STUBS = 0x1122100               # one stub per float site
 # Variable frame pacing (the menu's "Frame pacing: Variable"): the hook's time-based path, after the
-# float stubs (they end at 0x1122730). See fps_variable_code and scratchpad/agents/variable_pacing.md.
+# float stubs (they end at 0x1122730). See fps_variable_code.
 FPS_VAR = 0x1122800
 # The game's one-logic-frame function: FrameStepLoop runs it in battle (0x9226cd/0x922704), the
 # main thread in menus (0x760355; the pause menu stops FrameStepLoop's loop).
@@ -237,7 +243,7 @@ FPS_FLOAT_SITES = [
     (0x734010, None), (0x74591E, None), (0x759097, None), (0x75A939, None), (0x78D929, None),
     (0x78DAA9, None), (0x78DAE9, None), (0x7BE15C, None), (0x81AF20, None), (0x9293F3, None),
     (0x945729, None), (0x9667EA, None), (0x9705F4, None), (0xD17BF8, None), (0xD1805B, None),
-    # 2026-10-21 (research agent, scratchpad/agents/luoyang.md): conversions the first scan missed
+    # 2026-10-21 : conversions the first scan missed
     # (the loaded register reused, or the global read later in the function): a battle object's
     # tweens (0x58ed60 -> vtable+0x38), a per-player slot countdown, init caches, event item time,
     # and view 1's dt in the view manager. They saw 0/1 alternating instead of 60/fps.
@@ -250,9 +256,16 @@ FPS_FLOAT_SITES = [
 FPS_REAL_SITES = [0xA1820A, 0xA18230, 0x9226D6, 0x5566B9,
                   0x4954B4, 0x49582B, 0x49CB36, 0x49CBBC, 0x56A334, 0x56A6D2, 0x4DE8BD,
                   # Cutscene pre-roll on the BackRead thread (0x72c380): steps event time by the step
-                  # sampled once; a 0 there spun forever ("loading" hang, Luoyang opening cutscene;
-                  # scratchpad/agents/cutscene_stall.md).
+                  # sampled once; a 0 there spun forever ("loading" hang, Luoyang opening cutscene).
                   0x72C548]
+# Stage timers (the stage script's 16 timers at [0x11915a0]+0x25b68; running flags at +0x40): 0x52c3c0
+# does `if (running[i]) value[i] += step`, and starting a timer stores the vsync interval of that
+# moment as its running flag. That is 1 or 2 on the PS4; the 0/1 step above 60 FPS left a timer that
+# was started on a step-0 frame stopped for good, so script events that wait for it never came
+# (Lu Bu's eunuchs stage: He Jin does not die). The starts store the real vsync; the timers still
+# advance by the step, 60 a second. The two resets, the constructor, both forms of the script's
+# "start timer" command, and the setter (flag * vsync). `nostagetimer` leaves it out.
+FPS_STAGE_TIMER_SITES = [0x4D7869, 0x537129, 0x52BAA2, 0x50EA20, 0x528188, 0x50EA40]
 # The battle frame counter (battle+0x60f98, the AI's timebase: waits, time-outs, round-robins) is
 # advanced by max(step, 1) every battle frame, i.e. 117 times a second at 117 FPS: every AI wait
 # lasted half as long (Luoyang: Diao Chan never arrived at the gate). A step of 0 now skips it:
@@ -266,7 +279,7 @@ FPS_TIMER_DIV = 0x4DFEFD
 # mov eax, 60 in the setters: frames per second = 60 / vsync
 FPS_PER_SECOND = [0xA181E9, 0xA18239]
 
-# Luoyang bisection switches (scratchpad/agents/luoyang_trigger.md), all OFF by default:
+# Bisection switches, all OFF by default:
 # DW8_FPSX=raw,nostep,nofloat,floats=LO-HI,gate  or  the argument fpsx=a,b,... of this script.
 FPSX = {t for t in os.environ.get('DW8_FPSX', '').split(',') if t}
 FPSX_ALIASES = {'logic60': ('ai60', 'offscreen60'),     # fps_audit 2026-12-21
@@ -615,6 +628,105 @@ def fpsx_event_step_code(back_to, prologue):
     return bytes(c)
 
 
+# Scene clock (2026-12-23). The scene manager ([EV_MANAGER])
+# keeps its dt at +0x22474 and adds it to the scene time +0x22470 every frame while a scene plays
+# (state 5, 0x730b40: 0x730b81 / 0x730bf6 pass it to the steps, 0x730c03 adds it). The game writes
+# that dt only once, when the scene starts (0x7458b0 at 0x74591e, after setting vsync 1) and when
+# it resumes from pause (0x7310af / 0x73110c): float(vsync), a constant on the PS4. Here those
+# float sites read the frame's dt, and with variable pacing that is the MEASURED time of the last
+# frame (snapped to 60/fps only within +-10 %, clamped to 1.0): one slow frame at the start latches
+# up to 1.0 = 1.95x at 117 FPS for the whole scene. The gallery's event viewer (0x747430 sets
+# [GALLERY_FLAG] = 1) starts its scene right after the stage load (no briefing to wait for, a 60-
+# frame pre-fade), in the post-load warm-up.
+# galdt: in state 5, while [GALLERY_FLAG] is set, +0x22474 is refreshed from the frame's dt (FPS_DATA
+#        + 8) before the scene uses it: the scene clock follows the frames' real time. Stage scenes
+#        are untouched (the flag is only set inside 0x747430).
+# evdt:  the same without the flag test (every scene, in stage too).
+SCENE_DT_CAVE = 0x1122CC0           # free 0x1122cc0..0x1122d00 (after the spawn caves, before PHYS_DATA)
+SCENE_DT_SITE = 0x730B81            # vmovss xmm0, [rbx+0x22474]; vmovss [rbp-0x20], xmm0 (13 bytes)
+SCENE_DT_ORIG = bytes.fromhex('c5fa108374240200c5fa1145e0')
+GALLERY_FLAG = 0x1342E79            # byte: 1 while the gallery plays an event (0x747897 .. 0x747926)
+
+
+def fpsx_scene_dt_patches(image, out):
+    """`galdt` / `evdt`: see the notes above SCENE_DT_CAVE."""
+    at, cave = SCENE_DT_SITE, SCENE_DT_CAVE
+    if bytes(image[at:at + len(SCENE_DT_ORIG)]) != SCENE_DT_ORIG:
+        sys.exit(f'scene dt at {at:#x}: unexpected {bytes(image[at:at + 13]).hex(" ")}')
+    if any(image[cave:cave + 0x40]):
+        sys.exit(f'scene dt cave at {cave:#x} is not empty')
+    for desc, start, data in out:
+        if not isinstance(data, WRITABLE) and start < cave + 0x40 and cave < start + len(data):
+            sys.exit(f'scene dt cave overlaps "{desc}"')
+    c = bytearray()
+    if not fpsx_has('evdt'):                                        # galdt: gallery only
+        c += b'\x80\x3d' + rel32(cave, 7, GALLERY_FLAG) + b'\x00'    # cmp byte [gallery], 0   (7)
+        c += b'\x74\x10'                                            # je keep                 (2)
+    c += b'\xc5\xfa\x10\x05' + rel32(cave + len(c), 8, FPS_DATA + 8)  # vmovss xmm0, [dt]     (8)
+    c += b'\xc5\xfa\x11\x83\x74\x24\x02\x00'                        # vmovss [rbx+0x22474], xmm0 (8)
+    c += SCENE_DT_ORIG                                              # keep: the displaced code (13)
+    c += b'\xe9' + rel32(cave + len(c), 5, at + len(SCENE_DT_ORIG))  # jmp 0x730b8e
+    assert len(c) <= 0x40
+    return [("scene dt cave (galdt / evdt)", cave, bytes(c)),
+            ("scene dt site 0x730b81", at, b'\xe9' + rel32(at, 5, cave) + b'\xcc' * (len(SCENE_DT_ORIG) - 5))]
+
+
+# Below 60 FPS (2026-12-25) the same switch raises the menus to 60: the vblank goes up instead of down.
+# evcap (2026-12-24): with a patch file made for more than 60 FPS
+# the port slows its vblank to 60 Hz while a cutscene plays (gpu/shim/ucport_cutscene.h) and sets CAP_FLAG:
+#   1  the frame hook does what the game does at 60: step = the real vsync, dt = float(real vsync), and
+#      the float FPS global = 60 / vsync, whatever the pacing mode is and however long the frame took;
+#   2  the port's request to end that: the FPS global goes back to fps / vsync (as the patched setters
+#      write it), the flag to 4 and the frame goes on with the usual step code;
+#   4  not capped (the value in the file: tells the port that these patches can do it).
+CAP_FLAG = FPS_DATA + 0x3C          # u32, the last free one of the writable fps data
+CAP_IDLE = 4
+CAP_CAVE = 0x11228A0                # 0x60 bytes free after the FPS_VAR code (ends 0x1122894)
+CAP_CAVE2 = 0x11229C0               # 0x40 bytes free between OFF_CAVE and AI_DATA
+FPS_FLOAT = 0x113F844               # float FPS (its setters write N / vsync)
+
+
+def fpsx_cap_patches(image, out, fps, real, dt, resume, back):
+    """`evcap`: see the notes above CAP_FLAG. At its entry rax = elapsed tsc (kept), rcx, rdx, r11 and
+    xmm13-15 are free; the flags are those of `cmp [CAP_FLAG], 3` (below)."""
+    for cave, size in ((CAP_CAVE, 0x60), (CAP_CAVE2, 0x40)):
+        if any(image[cave:cave + size]):
+            sys.exit(f'cutscene cap cave at {cave:#x} is not empty')
+        for desc, start, data in out:
+            if not isinstance(data, WRITABLE) and start < cave + size and cave < start + len(data):
+                sys.exit(f'cutscene cap cave overlaps "{desc}"')
+    c60, cn = CAP_CAVE2 + 0x38, CAP_CAVE2 + 0x3C
+    def build(cave, parts):
+        c = bytearray()
+        for b_, target, at in parts:
+            b_ = bytearray(b_)
+            if target is not None:
+                b_[at:at + 4] = rel32(cave + len(c), len(b_), target)
+            c += b_
+        return bytes(c)
+    z = b'\0\0\0\0'
+    div = (b'\xc4\x41\x0a\x5e\xf7', None, 0)                        # vdivss xmm14, xmm14, xmm15
+    store = (b'\xc5\x7a\x11\x35' + z, FPS_FLOAT, 4)                 # vmovss [fps float], xmm14
+    a = build(CAP_CAVE, [
+        (b'\x83\x3d' + z + b'\x02', CAP_FLAG, 2),                    # cmp dword [flag], 2
+        (b'\xc5\x02\x2a\x3d' + z, real, 4),                         # vcvtsi2ss xmm15, [real]
+        (b'\x0f\x84' + z, CAP_CAVE2, 2),                            # je restore
+        (b'\xc5\x7a\x11\x3d' + z, dt, 4),                           # vmovss [dt], xmm15
+        (b'\x8b\x0d' + z, real, 2),                                 # mov ecx, [real]
+        (b'\x89\x0d' + z, VSYNC, 2),                                # mov [vsync], ecx (step)
+        (b'\xc5\x7a\x10\x35' + z, c60, 4),                          # vmovss xmm14, [60.0]
+        div, store,
+        (b'\xe9' + z, back, 1)])                                    # jmp back
+    b = build(CAP_CAVE2, [
+        (b'\xc7\x05' + z + struct.pack('<I', CAP_IDLE), CAP_FLAG, 2),  # restore: mov dword [flag], 4
+        (b'\xc5\x7a\x10\x35' + z, cn, 4),                           # vmovss xmm14, [fps]
+        div, store,
+        (b'\xe9' + z, resume, 1)])                                  # jmp resume (the usual step code)
+    assert len(a) <= 0x60 and len(b) <= 0x38
+    b = b.ljust(0x38, b'\xcc') + struct.pack('<ff', 60.0, float(fps))
+    return [("cutscene cap", CAP_CAVE, a), ("cutscene cap restore", CAP_CAVE2, b)]
+
+
 def fpsx_offscreen_patches(image, out, count=2):
     """`offscreen60`: both calls go through a cave that returns 0 on a step-0 frame (al = 0 is "not this
     unit's turn" for the first; the second's result is unused)."""
@@ -718,6 +830,13 @@ FPS_DEFAULT_OFF = ('nosched60e', 'noaiclock', 'raw', 'nostep', 'ai60', 'logic60'
 def fps_default_tokens(fps):
     if fps > 60 and not any(t in FPS_DEFAULT_OFF or t.startswith('sched') or t == 'evstep' for t in FPSX):
         FPSX.add('sched60e')
+    # Cutscenes (2026-12-25): evdt (the scene clock follows the frames) and evcap (cutscenes at 60 FPS, and
+    # menus at 60 with the 30 FPS setting) are on too; noevdt / noevcap leave them out.
+    if not any(t in ('raw', 'nostep') for t in FPSX):
+        if 'noevdt' not in FPSX and 'galdt' not in FPSX:
+            FPSX.add('evdt')
+        if 'noevcap' not in FPSX:
+            FPSX.add('evcap')
 
 
 def fps_patches(image, fps):
@@ -733,7 +852,8 @@ def fps_patches(image, fps):
     # tsc per 60 Hz tick (0 until the shim calibrates it), 60 / tsc Hz, last dt, late frames
     mode, frames, last_tsc, acc_tsc = FPS_DATA + 0x10, FPS_DATA + 0x14, FPS_DATA + 0x18, FPS_DATA + 0x20
     tick_tsc, inv_tick, last_dt, missed = FPS_DATA + 0x28, FPS_DATA + 0x30, FPS_DATA + 0x34, FPS_DATA + 0x38
-    out.append(("fps data", FPS_DATA, struct.pack('<IIff', 1, 0, 60.0 / fps, 60.0 / fps) + bytes(48)))
+    out.append(("fps data", FPS_DATA, struct.pack('<IIff', 1, 0, 60.0 / fps, 60.0 / fps) + bytes(44) +
+                struct.pack('<I', CAP_IDLE if fpsx_has('evcap') and fps > 60 or fpsx_has('evcap') and fps <= 45 else 0)))
     # the data is written by the game and the shim: its page is made writable by the loader
     out.append(("fps data writable", FPS_DATA, WRITABLE(64)))
     # the per-frame hook
@@ -762,11 +882,19 @@ def fps_patches(image, fps):
     emit(b'\x4c\x8b\x1d\0\0\0\0', (last_tsc, 3))                       # mov r11, [last tsc]
     emit(b'\x48\x89\x05\0\0\0\0', (last_tsc, 3))                       # mov [last tsc], rax
     emit(b'\x4c\x29\xd8')                                           # sub rax, r11 (elapsed)
+    cap_resume = None
+    if fpsx_has('evcap') and fps > 60 or fpsx_has('evcap') and fps <= 45:
+        emit(b'\x83\x3d\0\0\0\0\x03', (CAP_FLAG, 2))                   # cmp dword [cap flag], 3
+        emit(b'\x0f\x82\0\0\0\0', (CAP_CAVE, 2))                      # jb CAP_CAVE (1: capped, 2: end it)
+        cap_resume = t + len(code)
     emit(b'\x48\x8b\x0d\0\0\0\0', (tick_tsc, 3))                       # mov rcx, [tsc per tick]
     emit(b'\x48\x85\xc9')                                           # test rcx, rcx
     jump(b'\x74', 'locked')                                          # jz locked (not calibrated)
-    emit(b'\x83\x3d\0\0\0\0\x00', (mode, 2))                           # cmp dword [mode], 0
-    emit(b'\x0f\x85\0\0\0\0', (FPS_VAR, 2))                             # jne FPS_VAR
+    # Not at 30 FPS: FPS_VAR allows one 60 Hz tick a frame at most (half speed there); the locked
+    # path below makes exactly two, as the game's own 30 FPS step does.
+    if fps > 45:
+        emit(b'\x83\x3d\0\0\0\0\x00', (mode, 2))                       # cmp dword [mode], 0
+        emit(b'\x0f\x85\0\0\0\0', (FPS_VAR, 2))                         # jne FPS_VAR
     labels['locked'] = len(code)
     # Locked: acc += 60 * vsync; the step is how many times acc passed fps (60/fps 60 Hz ticks a
     # frame)
@@ -803,6 +931,8 @@ def fps_patches(image, fps):
     out.append(("fps per-frame step", t, bytes(code)))
     out.append(("fps variable pacing", FPS_VAR, fps_variable_code(real, acc_tsc, dt, scale, inv_tick,
                                                                 last_dt, missed, back)))
+    if cap_resume:
+        out += fpsx_cap_patches(image, out, fps, real, dt, cap_resume, back)
     out.append(("fps frame hook", FPS_FRAME, b'\xe9' + rel32(FPS_FRAME, 5, t) + b'\xcc'))
     # float sites: vmovss xmmN, [dt]; jmp back
     stub = FPS_STUBS
@@ -829,7 +959,8 @@ def fps_patches(image, fps):
         out.append(("event step (schedev)", EV_CAVE, fpsx_event_step_code(FPS_FRAME + 6, bytes(prologue))))
         out.append(("event step value", EV_STEP, struct.pack('<I', 1)))
     # real vsync readers
-    for at in FPS_REAL_SITES + ([EV_ACTOR_STEP] if fpsx_has('evstep') else []):
+    for at in FPS_REAL_SITES + ([EV_ACTOR_STEP] if fpsx_has('evstep') else []) + \
+            (FPS_STAGE_TIMER_SITES if fps > 60 and not fpsx_has('nostagetimer') else []):
         lea = image[at:at + 7]
         if lea[1] != 0x8D or (lea[2] & 0xC7) != 0x05 or \
                 at + 7 + struct.unpack_from('<i', lea, 3)[0] != VSYNC:
@@ -860,6 +991,8 @@ def fps_patches(image, fps):
         out += fpsx_offscreen_patches(image, out, 2 if fpsx_has('offscreen60') else 1)
     if fpsx_has('schedai', 'schedoff', 'schedcd'):
         out += fpsx_sched_patches(image, out)
+    if fpsx_has('galdt', 'evdt'):                                    # gallery_cutscene 2026-12-23
+        out += fpsx_scene_dt_patches(image, out)
     return out
 # ---- Field of view (fov): a scale on the scene views' vertical FOV (view +0x274, degrees),
 # written live by the menu (gpu/shim: runtime_patch_variable(FOV_SCALE)). It applies where the
@@ -896,7 +1029,7 @@ def fov_patches(image):
 
 # ---- Cheats (cheats): hooks the menu's cheat options switch through a data block it writes
 # (gpu/shim/ucport_cheats.cpp; offsets below must match it). Found from the FLiNG PC trainer's
-# scripts and the PS4 code (STATUS.md, "Cheat menu"):
+# scripts and the PS4 code:
 #  - AddUnitHp(unit index edi, float amount xmm0) at 0x549fc0 (the PC trainer's damage hook;
 #    found with UC_WATCH on the player's HP): HP = clamp(HP + amount, 0, max), officers'
 #    damage scaled. Damage to the enemy side is multiplied (or made -99999: super damage);
@@ -917,7 +1050,6 @@ CHEAT_END = 0x1123B80       # START_MOUNT_CAVE, then MOVIE_CAVES
 # (rdi = r15, esi = kind) and puts it in stable slot 0x58 | (player != 0) (r12d = player index),
 # which 0x54b590 makes the spawn use in Story/Musou. For player 1 the cave replaces the kind with
 # the menu's choice (byte CHEAT_DATA + 0x17; 0xff = the game's own) when it is a valid kind (< 0x11).
-# Found by a research agent (2026-10-21, scratchpad/agents/horses.md).
 START_MOUNT_SITE = 0x5489ED     # mov rdi, r15 ; mov esi, eax (5 bytes) -> back at 0x5489f2
 START_MOUNT_CAVE = 0x1123B80
 START_MOUNT_KIND = 0x1123017
@@ -974,6 +1106,26 @@ class Asm:
                 out += it[1] + struct.pack('<i', it[2] - (at + n))
             at += n
         return bytes(out)
+
+
+# ---- Weapon affinity (affinity=neutral, affinity=flinch) ------------------------------------
+# After the affinity options of zmod, the PC mod by Fragonite (ideas by tetsuo9999); found again in
+# the PS4 code, no code taken. 0x45a030(player, target's element) returns the entry of the 3 x 3 table
+# at 0xde12f0: 0 / 2 = one side has the advantage, 1 = neutral (also what the game itself returns
+# without the table when a battle flag is set). Its callers: damage, the advantage effects, flinching.
+#   neutral: always 1.
+#   flinch:  the table stays, but an officer with the advantage over the player's weapon can flinch
+#            (0x591000 returned "no" for a 2 before its other checks).
+AFFINITY_LOAD = 0x45A1D4            # mov eax, [rax + rcx*4] (3 bytes)
+AFFINITY_FLINCH = 0x5910BC          # je 0x5911cd (6 bytes)
+
+
+def affinity_patches(image, mode):
+    at, original, new = {'neutral': (AFFINITY_LOAD, '8b0488', '6a0158'),           # push 1; pop rax
+                         'flinch': (AFFINITY_FLINCH, '0f840b010000', '660f1f440000')}[mode]   # nop
+    if image[at:at + len(original) // 2] != bytes.fromhex(original):
+        sys.exit(f'weapon affinity at {at:#x}: unexpected {image[at:at + 6].hex(" ")}')
+    return [(f'weapon affinity {mode}', at, bytes.fromhex(new))]
 
 
 def cheat_patches(image):
@@ -1075,7 +1227,7 @@ def cheat_patches(image):
     return out
 
 
-# ---- Cloth / physics at 120 FPS (physics120, scratchpad/agents/physics120.md) ---------------
+# ---- Cloth / physics at 120 FPS (physics120) ---------------
 # The cloth system (hair, capes, skirts: G1M NUNO/NUNV/NUNS objects, system update 0xac1e20 and
 # its worker twin 0xac2340) calls one update per cloth type with the dt in SECONDS in xmm0:
 #   0xac61e0 0xacbe30 0xad28d0 0xad9d10 0xad5fc0, each starting
@@ -1157,7 +1309,7 @@ def physics120_patches(image, existing, probe):
     return out
 
 
-# ---- Cloth substep rate (physics120hz, scratchpad/agents/physics120.md section 9) ------------
+# ---- Cloth substep rate (physics120hz) ------------
 # Each cloth object keeps its substep rate R in [obj+0x168] (60 Hz in the NUNV data); the solver does
 # n = round((dt + rest) * R) substeps of h = 1/R per call, so at 117 FPS n alternates 1,0,1,0 and the
 # cloth only changes every other frame. These are the 8 stores of R (constructors and the parameter
@@ -1243,6 +1395,9 @@ def main():
             continue
         if arg == 'cheats':
             patches += cheat_patches(image)
+            continue
+        if arg in ('affinity=neutral', 'affinity=flinch'):
+            patches += affinity_patches(image, arg[9:])
             continue
         if arg == 'graphicstab':
             # Options > GRAPHICS opens the port's menu, main menu > QUIT GAME (tools/dw8_native_menu.py)

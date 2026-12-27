@@ -610,6 +610,36 @@ const RuntimeGuestCallback *runtime_guest_callbacks(size_t *count) {
     return guest_callbacks;
 }
 
+/* dw8port: L3+R3 opens the port's menu (ucport_overlay.cpp), but the two clicks never land on the
+ * same sample, and R3 alone is Rage: a lone stick click reaches the game CLICK_HOLD_US late, and
+ * when the other stick is clicked within that time the game sees neither. A click let go sooner is
+ * reported for CLICK_PULSE_US after its release. `held`: bit 0 left stick, bit 1 right stick. */
+#define CLICK_HOLD_US 120000
+#define CLICK_PULSE_US 50000
+static struct { uint32_t before; int chord; uint64_t down_at[2], pulse_until[2]; } clicks;
+static uint32_t filter_stick_clicks(uint32_t held, uint64_t now) {
+    uint32_t out=0;
+    if (held==3) clicks.chord=1;
+    if (clicks.chord) {
+        if (!held) clicks.chord=0;
+        clicks.before=held;
+        clicks.pulse_until[0]=clicks.pulse_until[1]=0;
+        return 0;
+    }
+    for (int i=0;i<2;++i) {
+        const uint32_t bit=1u<<i;
+        if (held & bit) {
+            if (!(clicks.before & bit)) clicks.down_at[i]=now;
+            if (now-clicks.down_at[i]>=CLICK_HOLD_US) out|=bit;
+        } else {
+            if ((clicks.before & bit) && now-clicks.down_at[i]<CLICK_HOLD_US) clicks.pulse_until[i]=now+CLICK_PULSE_US;
+            if (now<clicks.pulse_until[i]) out|=bit;
+        }
+    }
+    clicks.before=held;
+    return out;
+}
+
 static void sample_host(PadData *d) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -623,7 +653,10 @@ static void sample_host(PadData *d) {
     uint32_t mouse=0;
     int wheel=0, captured=ucgpu_mouse_sample(&mdx,&mdy,&mouse,&wheel);
     if (capture_action>=0) sample_capture(SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL,mouse,wheel);
-    if (ucgpu_overlay_captures_input()) return; /* settings menu open: neutral input */
+    if (ucgpu_overlay_captures_input()) { /* settings menu open: neutral input */
+        memset(&clicks,0,sizeof(clicks)); clicks.chord=1; /* until the sticks are let go: not the game's clicks */
+        return;
+    }
     /* Scripted runs (UC_PAD_FILE) ignore the player's controller and keyboard: a pad in use on
      * the same PC reached the test window (UC_PAD_HOST=1 keeps them). */
     static int scripted=-1;
@@ -637,9 +670,14 @@ static void sample_host(PadData *d) {
     if (wheel<0) wheel_until_us[1]=now+80000;
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     if (g) {
+        const uint32_t sticks=filter_stick_clicks((SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_LEFT_STICK) ? 1u : 0u)
+            | (SDL_GetGamepadButton(g,SDL_GAMEPAD_BUTTON_RIGHT_STICK) ? 2u : 0u),now);
         for (int a=0;a<16;++a) {
             const int b=input.pad[a];
-            if (b>=0 && SDL_GetGamepadButton(g,(SDL_GamepadButton)b)) d->buttons|=actions[a].ps;
+            const bool down=b==SDL_GAMEPAD_BUTTON_LEFT_STICK ? (sticks & 1)!=0
+                : b==SDL_GAMEPAD_BUTTON_RIGHT_STICK ? (sticks & 2)!=0
+                : b>=0 && SDL_GetGamepadButton(g,(SDL_GamepadButton)b);
+            if (down) d->buttons|=actions[a].ps;
             else if (b==PAD_TRIGGER_LEFT || b==PAD_TRIGGER_RIGHT) {
                 const uint8_t v=trigger(SDL_GetGamepadAxis(g,b==PAD_TRIGGER_LEFT ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
                                                                               : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));

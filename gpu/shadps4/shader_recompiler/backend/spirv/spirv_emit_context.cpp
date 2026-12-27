@@ -352,6 +352,7 @@ void EmitContext::DefineInputs() {
     }
     case SwStage::Fragment: {
         if (FragmentMotion() || info.loads.GetAny(IR::Attribute::FragCoord) ||
+            info.loads.GetAny(IR::Attribute::FragCoordRaw) || // ucport: dw8xl-pc-port daa76bf
             (info.loads.GetAny(IR::Attribute::BaryCoordPullModel) &&
              !profile.supports_amd_shader_explicit_vertex_parameter)) {
             frag_coord = DefineVariable(F32[4], spv::BuiltIn::FragCoord, spv::StorageClass::Input);

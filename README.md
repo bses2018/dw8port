@@ -18,6 +18,25 @@ anti-aliasing on top.
 cutscenes and menus are playable. Not every stage has been tested. Read [Known issues](#known-issues) before you play, and
 [If you get stuck](#if-you-get-stuck) when something does not happen.
 
+## Screenshots
+
+![Lu Bu on Red Hare in the Chang Shan fire at 4K](https://raw.githubusercontent.com/bses2018/dw8port/v0.2.0/docs/images/changshan_fire_4k.jpg)
+
+| Launcher | In-game menu |
+|---|---|
+| ![Launcher, Play page](https://raw.githubusercontent.com/bses2018/dw8port/v0.2.0/docs/images/launcher_play.jpg) | ![In-game menu, Display page](https://raw.githubusercontent.com/bses2018/dw8port/v0.2.0/docs/images/menu_display.jpg) |
+| ![Launcher, Settings page](https://raw.githubusercontent.com/bses2018/dw8port/v0.2.0/docs/images/launcher_settings.jpg) | ![In-game menu, Anti-aliasing and upscaling](https://raw.githubusercontent.com/bses2018/dw8port/v0.2.0/docs/images/menu_upscaling.jpg) |
+
+**DLC outfits from your own Steam copy**
+
+| Dynasty Warriors 3 outfit | Outfit list |
+|---|---|
+| ![Lu Bu in his Dynasty Warriors 3 outfit](https://raw.githubusercontent.com/bses2018/dw8port/v0.2.0/docs/images/outfit_dw3_rage.jpg) | ![Officer select with the DW3 to DW6 costumes](https://raw.githubusercontent.com/bses2018/dw8port/v0.2.0/docs/images/outfit_list.jpg) |
+
+**Frame generation:** a real frame, the one DLSS generated after it, and the next real frame.
+
+![Frame generation](https://raw.githubusercontent.com/bses2018/dw8port/v0.2.0/docs/images/frame_generation.jpg)
+
 ## Quick start
 
 **You need:**
@@ -38,16 +57,24 @@ cutscenes and menus are playable. Not every stage has been tested. Read [Known i
    because the game is being set up for your PC. Later starts are quick.
 
 **While playing:**
-- Press **Insert** on the keyboard, or **L3 + R3** on a controller, to open the port's menu.
+- Press **F10** on the keyboard, or **L3 + R3** on a controller, to open the port's menu.
 - In the game's own menus, **Options > GRAPHICS** opens the picture settings, and
   **QUIT GAME** on the main menu closes the game.
 - Your saves and settings are in the `data` folder next to the launcher. Back it up before
   you update or move the port.
 
 **Optional extras, both in the launcher under Game folder > Port:**
-- **Install DLSS from NVIDIA:** sharper anti-aliasing on GeForce RTX cards.
+- **Install DLSS from NVIDIA:** sharper anti-aliasing on GeForce RTX cards, and DLSS Frame
+  Generation on RTX 40 or newer.
 - **Build HD textures:** sharper menus and text for 1440p and 4K, made from your own game
   files. Takes about 10 minutes on a fast graphics card, longer on slower ones.
+
+**On a slower PC,** turn on **Upscaling** (needs FSR 3.1 or DLSS as anti-aliasing) first. If that is not
+enough, set the frame rate to **30 FPS** and turn on **Frame generation**: the game runs
+at its full speed at 30 and the display shows 60. See [Frame generation](#30-fps-and-frame-generation).
+
+**For the smoothest picture,** match the frame rate, G-Sync and V-Sync to your display: see
+[Recommended settings](#recommended-settings).
 
 **High frame rates (90-240 FPS) are experimental.** They look smoother, but some story events
 and AI can break above 60. If something does not happen when it should, go back to 60 FPS
@@ -55,22 +82,85 @@ and AI can break above 60. If something does not happen when it should, go back 
 
 **To uninstall,** delete the folder. Nothing is installed anywhere else.
 
+## Recommended settings
+
+Even motion needs one frame rate cap that suits your display. The port has its own: the **Frame
+rate** setting. Set it by your display's refresh rate (Windows: Settings > System > Display >
+Advanced display), and turn off every other cap. The settings are in the launcher under
+**Settings**, and in the in-game menu (F10) under **Display**. Frame rate, G-Sync / VRR and V-Sync
+apply after a restart.
+
+### 1. Set the frame rate for your display
+
+**With G-Sync, FreeSync or another variable refresh rate (VRR):** turn **G-Sync / VRR on** in the
+port as well, not only in the graphics driver, and leave V-Sync off. The port then stays 3 FPS below
+the frame rate you pick, so it never runs into the display's limit.
+
+| Refresh rate | Frame generation off | Frame generation on |
+|---|---|---|
+| 60 Hz | 60 (shows 57) | see the next table |
+| 120 Hz | 120 (shows 117) | 60 (shows 114) |
+| 144 Hz | 144 (shows 141) | 60 (shows 114) |
+| 165 Hz | 165 (shows 162) | 60 (shows 114) |
+| 240 Hz | 240 (shows 237) | 120 (shows 234), or 60 (shows 114) |
+
+**Without variable refresh:** turn **V-Sync on** and G-Sync / VRR off. The number shown has to match
+the refresh rate exactly.
+
+| Refresh rate | Frame generation off | Frame generation on |
+|---|---|---|
+| 60 Hz | 60 | 30 (shows 60) |
+| 120 Hz | 120 | 60 (shows 120) |
+| 144 or 165 Hz | 144 or 165 | set the display to 120 Hz in Windows, then 60 (shows 120) |
+| 240 Hz | 240 | 120 (shows 240) |
+
+Pick a rate your PC can hold: if it can't, the game slows down. Rates above 60 are experimental
+(see [If you get stuck](#if-you-get-stuck)), so 60 with frame generation is the safest way to a smooth
+picture on a fast display.
+
+### 2. Turn off other frame rate caps
+
+A second cap at or just below the number the port shows makes it skip a frame at regular intervals:
+a small, evenly spaced hitch. Look in:
+- **RivaTuner (RTSS), also used by MSI Afterburner:** add `DynastyWarriors8.exe` and set its
+  **Framerate limit** to 0. A limit under "Global" counts for every game.
+- **NVIDIA app or NVIDIA Control Panel:** set **Max Frame Rate** to Off for the game.
+- **AMD Software:** turn off **Radeon Chill** and **Frame Rate Target Control** for the game.
+
+If you want to keep such a cap, set it a few FPS above the number the port shows.
+
+### 3. Check it
+
+Turn on **Show FPS**. The number should stay at the one in the table. If it is steady but lower and you
+see a regular hitch, another cap is still on. If it moves up and down, your PC can't hold the rate:
+pick a lower one or turn on **Upscaling**.
+
 ## Features
 
 - **Gameplay and presentation:** title, menus, saves, Story and Free mode battles, cutscenes, and
   full audio (BGM, voices, 5.1 output).
 - **Resolution:** native 1080p, 1440p and 4K. The game's render targets are resized; the image
   is not a stretched 1080p one. 21:9, 32:9 and 16:10 are experimental.
-- **Frame rate:** the original 60, or 90, 120, 144, 165 or 240 FPS. Timers and game speed are
-  scaled to match. G-Sync/VRR mode is available, and a V-Sync switch (off by default) for
+- **Frame rate:** 30 for slower PCs, the original 60, or 90, 120, 144, 165 or 240 FPS. Timers and
+  game speed are scaled to match, and cutscenes play at 60 at most, at their normal speed. G-Sync/VRR mode is available, and a V-Sync switch (off by default) for
   monitors without one forced by the graphics driver.
 - **Anti-aliasing at native resolution:**
   - FXAA, TAA and AMD FSR 3.1 native AA (MIT, any GPU).
   - NVIDIA DLAA, optional. The launcher installs DLSS from NVIDIA; see [NVIDIA DLSS](#nvidia-dlss).
-  - The port renders at native resolution; upscaling and frame generation are off in this port.
+- **Upscaling, off by default:** DLSS or FSR 3.1 can draw the 3D scene at 77 % (Ultra Quality) down to
+  33 % (Ultra Performance) of your resolution for more FPS, while the HUD and text stay at full size.
+  **Quality (67 %)** is a good first choice at 4K. A sharpness slider goes with it.
+- **Frame generation:** AMD FSR 3.1 (any graphics card) or NVIDIA DLSS (RTX 40 or newer); see
+  [Frame generation](#30-fps-and-frame-generation).
+- **Steam saves:** bring your progress over from the Steam version; see
+  [Steam saves](#steam-saves).
+- **DLC outfits, optional:** the DW3 to DW6 outfit packs you own on Steam; see
+  [DLC outfits](#dlc-outfits-from-steam-optional).
 - **HD textures, optional:** sharper menus, HUD, banners and text for high resolutions, made on
   your PC from your own game files; see [HD textures](#hd-textures-optional).
-- **Port menu:** Insert, or L3+R3 on a controller, opens the port's in-game menu.
+- **Port menu:** F10 (or Insert), or L3+R3 on a controller, opens the port's in-game menu, drawn in
+  the style of the game's own menus, with drop-downs that stay as you left them. It has a field of view
+  slider, a starting horse for Story and Musou battles, and cheats, among other settings.
 - **Launcher:** game folder checks, graphics settings, keyboard/mouse bindings, save backups,
   achievements, mods, and a "Play" shortcut for Steam.
 - **Input:** controller via SDL3 (PlayStation, Xbox and Switch pads); keyboard and mouse with
@@ -97,7 +187,7 @@ and AI can break above 60. If something does not happen when it should, go back 
 - 16 GB RAM recommended. There is no tested minimum spec yet.
 
 Nothing else needs installing: the launcher's Python tools run on the copy of Python included
-in `python\` (with numpy and Pillow in `pylibs\`). Settings (`dw8port.ini`), saves, shader caches and mods live in `data\` next to
+in `python\` (with numpy, Pillow and ncnn in `pylibs\`). Settings (`dw8port.ini`), saves, shader caches and mods live in `data\` next to
 the launcher.
 
 ## Is it safe to download?
@@ -117,17 +207,25 @@ does, so you can check it yourself:
     program files are signed by the Python Software Foundation, and the zip it comes from has
     SHA-256 `d012f3aa29cf07436dae8aea1fec0fd195c2612a0b059b1f915ae0afb9ad1f62`, as published
     by python.org.
-  - `pylibs\`: [numpy](https://pypi.org/project/numpy/2.5.5/) 2.5.5 and
-    [Pillow](https://pypi.org/project/pillow/13.0.0/) 13.0.0, the official wheels from PyPI
-    for that Python, unpacked unmodified. Two tools use them
+  - `pylibs\`: [numpy](https://pypi.org/project/numpy/2.5.5/) 2.5.5,
+    [Pillow](https://pypi.org/project/pillow/13.0.0/) 13.0.0 and
+    [ncnn](https://pypi.org/project/ncnn/1.0.20261020/) 1.0.20261020, the official wheels from PyPI
+    for that Python, unpacked unmodified. Three tools use them
     (`tools\graphics_tab.py`: it draws the GRAPHICS and QUIT GAME menu labels from your game's
-    own pictures; `tools\dw8_hd_textures.py`: the optional [HD textures](#hd-textures-optional)). Their program files are not code-signed by their projects (only Microsoft's
+    own pictures; `tools\dw8_hd_textures.py`: the optional [HD textures](#hd-textures-optional);
+    `tools\dw8_dlc.py`: the optional [DLC outfits](#dlc-outfits-from-steam-optional)). Their program files are not code-signed by their projects (only Microsoft's
     C++ runtime inside numpy is), so check the wheels instead: `numpy-2.5.5-cp315-cp315-win_amd64.whl` has SHA-256
-    `ae9cfe4e985139c5f2db69d4310de7348bd0abc02cfdc06991c4419065f6fdca` and
+    `ae9cfe4e985139c5f2db69d4310de7348bd0abc02cfdc06991c4419065f6fdca`,
+    `ncnn-1.0.20261020-cp315-cp315-win_amd64.whl` has
+    `88b831ae1208a70cfbbc2003933619c65cd8ccca5dc6bd31872fe525ac29a975` and
     `pillow-13.0.0-cp315-cp315-win_amd64.whl` has
     `d4737f50d23ddd11d6685faacbb9252887dde0bc7997127757247983d74399d6`, as PyPI lists them, and
     the `RECORD` file in each `*.dist-info` folder lists the SHA-256 of every file.
   - `tools\*.py` and `scripts\*.py`: plain-text Python scripts you can read before running.
+  - `tools\dlc\texconv.exe`: Microsoft's
+    [DirectXTex](https://github.com/microsoft/DirectXTex/releases/tag/may2026) texture tool, unmodified
+    and signed by Microsoft, and `tools\voice\dw8_voice.dll`, built from `tools/voice/dw8_voice.c`.
+    Only the DLC page uses them.
   - `SHA256SUMS.txt`: the SHA-256 of every file in the release. Each release's notes give the
     zip's own SHA-256.
 - **No installer, no administrator rights:** nothing is installed. No registry entries,
@@ -135,14 +233,15 @@ does, so you can check it yourself:
   launcher and the game. Everything it writes stays inside its own folder (`data\`; DLSS goes
   into `bin\`). Delete the folder to remove it completely. The one thing outside it is your
   graphics driver's own shader cache, which the driver keeps for every game.
-- **Your game files are only read:** the converted copy of the game code, settings, saves and
+- **Your game files are only read,** and so are your Steam game and Steam save when you import from
+  them. The converted copy of the game code, settings, saves and
   caches are written to `data\`. If you use shadPS4, the launcher also reads its trophy key
   (`%APPDATA%\shadPS4\keys.json`) to show achievement names; it never changes it.
 - **Network:**
   - The launcher connects to the internet only when you ask it to, in two places. The first is
     **Install DLSS from NVIDIA...**, after you accept NVIDIA's license. It then runs
     `tools\dw8_dlss.py`, which downloads NVIDIA's file from NVIDIA's GitHub repository and
-    keeps it only if its SHA-256 matches NVIDIA's release.
+    keeps it only if its SHA-256 matches NVIDIA's release (two files with frame generation).
   - The second is **Build HD textures...**, after you agree in its dialog. It then runs
     `tools\dw8_hd_textures.py`, which downloads the upscaler into `data\hdtools\` (41 MB):
     the [ncnn](https://pypi.org/project/ncnn/1.0.20261020/) wheel from PyPI and the
@@ -193,6 +292,8 @@ anti-aliasing off).
 
 ## Known issues
 
+- **L3 + R3 is also the Rage button:** on a controller it opens the port's menu and starts Rage when
+  the gauge is full. Use F10 on the keyboard to open the menu without it.
 - **Story triggers and AI above 60 FPS:** since 0.1.2 the AI's timed decisions and the units
   out of sight run at the PS4's 60 Hz pace at any frame rate, while in-engine cutscenes keep
   their own timing. This fixed Escape from Luoyang. Other triggers or AI behaviour (a summoned
@@ -200,6 +301,9 @@ anti-aliasing off).
   report them, and say whether they also happen at 60.
 - **Physics above 60 FPS:** hair, capes, reins and weapon trails can move too fast, jitter or
   update every other frame. At 60 they look as on PS4.
+- **A small hitch at regular intervals:** usually another program limits the frame rate just below
+  what the port shows. Turn on **G-Sync / VRR** in the port if your display has it, and turn off other
+  FPS limits; see [Recommended settings](#recommended-settings).
 - **Slowdown:** if the PC cannot hold the chosen frame rate, the game slows down, as it does on
   PS4. Pick a rate your PC holds.
 - **Fire attacks (Chang Shan, Lu Bu's story, the Yellow Turban stages):**
@@ -210,7 +314,10 @@ anti-aliasing off).
     the launcher (Settings > Launch options) and please report it. Needs a GPU with
     `VK_EXT_external_memory_host` (NVIDIA and AMD have it); without it the game runs as before.
     Since 0.1.2 the first minute of a battle no longer drops to about 50 FPS while the shared
-    buffers are found: the fire holds about 80-90 from the start.
+    buffers are found.
+    Since 0.2.0 the game also waits for the GPU to finish with that memory before it reuses it (this
+    stops the white flashes) and frames are paced better: on the same PC at 4K, the Chang Shan fire
+    runs at about 75-80 FPS with DLAA in its heaviest part and about 100-117 with DLSS Quality.
   - **Missing particles:** some fire particles are drawn by the PS4's stream-out hardware,
     which the port does not emulate yet, so they are not drawn.
   - **Large fire shader (Display > Large effect shaders):** one fire compute shader is so
@@ -228,10 +335,15 @@ anti-aliasing off).
 - **1440p/4K image:** some shimmering, and slight softness at 4K because the post filter assumes
   1080p. Bloom and depth of field use fixed low-resolution buffers. Faint tile seams show on
   some static menu backgrounds.
+- **White flashes in fire attacks:** fixed in 0.2.0. A rare single flash is still possible; please report it
+  with your graphics card and settings.
 - **Anti-aliasing:** TAA Classic is blurry and TAA Sharp is barely tested. FSR 3.1 and DLAA can
   ghost on horse tails and manes. Anti-aliasing is off in split screen.
-- **Strand hair:** horse tails and manes break apart with `object_motion=1` in `dw8port.ini`.
-  Keep it at 0, the default.
+- **Frame generation:** fast weapon effects and combos can show artifacts. It needs a base frame rate
+  your PC holds.
+- **HDR (experimental, off by default):** the picture can look washed out.
+- **Japanese voices:** the import works, but nobody has confirmed them in the game yet. Please report
+  how they sound.
 - **Ultrawide, 16:10 and split screen:** new and untested. The HUD is centred or stretched,
   not anchored to the edges, and a second controller may not be recognised.
 - **Audio:** reverb and music ducking under speech are missing.
@@ -241,9 +353,35 @@ anti-aliasing off).
   button glyphs and the controller pictures are not generated automatically; see
   `tools/make_glyphs.py`.
 - **MODS tab:** experimental, and the horse imports are unfinished. Leave "Use mods" off.
+- **Weapon affinity (launcher, Mods page):** new; its effect in battle has not been confirmed yet.
 - **Native menu entries:** the GRAPHICS and QUIT GAME labels are drawn for the English menus of
   the European 01.00 game. With another version or language the entries still work but can keep
   the game's own labels (NETWORK, IMPORT). They can be turned off in the launcher.
+
+## 30 FPS and frame generation
+
+Frame generation shows one generated picture between every two that the game draws: 30 FPS looks
+like 60, and 60 looks like 120. The game itself keeps running at the frame rate you picked.
+
+- **Set the frame rate to half your display's refresh rate:** 30 on a 60 Hz display, 60 on a 120 Hz
+  one. The setting is greyed out when the frame rate is too high for the display.
+- **G-Sync or FreeSync display:** turn on **G-Sync / VRR** too. Otherwise use **V-Sync**. See
+  [Recommended settings](#recommended-settings).
+- **Slower PC:** choose **30 FPS** and turn on **Frame generation**. Menus still run at 60.
+- **FSR 3.1** works on any graphics card that runs the port. **DLSS** needs a GeForce RTX 40 or newer
+  and usually looks better; tick its box when you [install DLSS](#nvidia-dlss).
+- It adds about half a frame of input delay.
+
+## Steam saves
+
+The launcher's **Saves** page can bring in your progress from the Steam version of Dynasty Warriors 8:
+Xtreme Legends Complete Edition: gold, officers, weapons, story and Ambition Mode.
+
+- It **replaces** the port's progress; the two are not mixed. The port's saves are backed up first, and
+  you can restore them on the same page.
+- Settings and score rankings stay as they are in the port. A battle suspended half-way on Steam can't
+  be carried over, so finish it there first.
+- Start the port once before you import, so that it has a save to replace. Your Steam save is only read.
 
 ## NVIDIA DLSS
 
@@ -252,20 +390,36 @@ DLSS is NVIDIA software and is not shipped with this port.
 **Installing it:**
 1. In the launcher, go to **Game folder > Port > Install DLSS from NVIDIA...**. The launcher
    shows where the files come from and links NVIDIA's license.
-2. After you accept the license, it downloads `nvngx_dlss.dll` directly from NVIDIA's
+2. After you accept the license, it downloads `nvngx_dlss.dll` (and `nvngx_dlssg.dll` if you tick
+   Frame Generation) directly from NVIDIA's
    repository ([github.com/NVIDIA/DLSS](https://github.com/NVIDIA/DLSS), release `v310.9.16`).
-   The port uses it as DLAA (anti-aliasing at native resolution).
+   The port uses them for DLAA (anti-aliasing at native resolution), upscaling and frame generation.
 3. Each file goes into `bin\` only if its SHA-256 matches NVIDIA's published file.
 
 **Removing it:** **Remove DLSS** deletes the files again.
 
-**Without DLSS:** the DLAA choice falls back to FSR 3.1. A GeForce RTX card is
-required for DLSS.
+**Without DLSS:** the DLSS / DLAA choice falls back to FSR 3.1. DLSS needs a GeForce RTX card, and DLSS
+Frame Generation an RTX 40 or newer.
 
 **What the release does ship:**
 - `bin\ucport_dlss.dll`, the port's bridge to DLSS. Its source (`gpu/dlss_bridge`) is MIT.
 - The built DLL contains code from NVIDIA's DLSS SDK under the NVIDIA RTX SDKs License,
   included in the release as `licenses\NVIDIA-RTX-SDKs-LICENSE.txt`.
+
+## DLC outfits from Steam (optional)
+
+The launcher's **DLC** page imports outfit DLC you own for the Steam version of the game.
+
+- **For now only the DYNASTY WARRIORS 3, 4, 5 and 6 outfit packs** (Old Costume Packs) are
+  supported, plus the free **Japanese voice pack** (not confirmed in the game yet). Other DLC
+  (weapons, stages, music) is not imported.
+- **No DLC and no game file comes with the port.** The outfits are made on your PC from the files
+  Steam installed and from your own PS4 game files (the officers' faces). Both folders are only read.
+- **How:** the Steam folder is found by itself or chosen with **Browse...**; every file of a pack is
+  checked, then **Import** builds the outfits. It can be cancelled and goes on where it stopped.
+- `tools/dw8_dlc.py` and `tools/dlc/` hold the converter. Two small neural networks turn the Steam
+  version's textures into the kinds the PS4 version uses. Their weights
+  (`tools/dlc/outfit_*.bin`) are learned numbers; they hold no pictures or models of the game.
 
 ## HD textures (optional)
 
@@ -350,7 +504,8 @@ This port stands on the work of:
   [uncharted_pc](https://github.com/Supermedo/uncharted_pc);
 - IFreemz's DLSS bridge;
 - FireBurn's FSR-Vulkan;
-- [zmod](https://github.com/Fragonite/zmod), as the reference for frame-time scaling.
+- [zmod](https://github.com/Fragonite/zmod) by Fragonite, as the reference for frame-time scaling and
+  for the weapon affinity option.
 
 The full list and the third-party licenses are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

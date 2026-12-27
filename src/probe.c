@@ -13,6 +13,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
+#include "redzone.h"
 #else
 #include <sys/mman.h>
 #include <malloc.h>
@@ -31,6 +32,7 @@ typedef struct { uint64_t target, kind, value, addend; } Reloc;
 static char (*names)[128];
 static uint64_t import_count;
 static unsigned char *image;
+static uint64_t image_bytes; /* its size, once loaded */
 unsigned char *uc_image_base; /* the game image, for the game option toggles (ucport_game.cpp) */
 static size_t page_size;
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
@@ -222,11 +224,39 @@ static int watch_hit(EXCEPTION_POINTERS *info) {
            rip-(uintptr_t)image,value,f,caller-(uint64_t)(uintptr_t)image);
     return 1;
 }
+/* UC_RED_ZONE=probe (diagnostics): counts the access faults taken in game code while the thread's
+ * last processor state component was in use. Windows saves that state (XSAVE) in an area ending 8
+ * bytes below the faulting stack pointer and writes only the components in use; the last one
+ * (ZMM16-31 with AVX-512, else the upper YMM halves) covers the game's 128-byte red zone
+ * (src/redzone.cpp has the start-up probe). Such a fault overwrote the red zone of the function
+ * it interrupted, whether or not that function keeps data there. */
+static int red_zone_meter=-1;
+static void red_zone_meter_fault(const EXCEPTION_POINTERS *info) {
+    static volatile LONG seen, hits;
+    static DWORD64 last_component;
+    const uintptr_t rip=(uintptr_t)info->ContextRecord->Rip;
+    if (!image || rip-(uintptr_t)image>=image_bytes) return;
+    if (!last_component) {
+        const DWORD64 enabled=GetEnabledXStateFeatures()&0xff; /* x87, SSE, AVX, MPX x2, AVX-512 x3 */
+        last_component=enabled&0x80 ? 0x80 : enabled&4 ? 4 : UINT64_C(1)<<63;
+    }
+    DWORD64 in_use=0;
+    const LONG n=InterlockedIncrement(&seen);
+    if (GetXStateFeaturesMask(info->ContextRecord,&in_use) && (in_use&last_component)) {
+        const LONG h=InterlockedIncrement(&hits);
+        if (h<=8 || h%10000==0)
+            printf("Red zones (probe): fault %ld of %ld in game code with %s in use, at guest offset 0x%" PRIxPTR
+                   " (thread %lu): its red zone was overwritten\n",h,n,last_component==0x80 ? "ZMM16-31" : "the upper YMM halves",
+                   rip-(uintptr_t)image,GetCurrentThreadId());
+    } else if (n==100000 || n==1000000)
+        printf("Red zones (probe): %ld faults in game code so far, %ld with the red zone overwritten\n",n,hits);
+}
 static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record=info->ExceptionRecord;
     DWORD code=record->ExceptionCode;
     if (code==EXCEPTION_SINGLE_STEP && watch_hit(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
+        if (red_zone_meter>0) red_zone_meter_fault(info);
         /* GPU page tracking (write-protected guest pages) is resolved first. */
         if (gpu_enabled && ucgpu_handle_fault(info,(void *)record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
         if (runtime_fault_recover) {
@@ -407,6 +437,7 @@ static volatile int writable_ready;
 /* The game image (offsets as in tools/disasm.py are image + offset), for the GPU side's cheat
  * menu (gpu/shim/ucport_cheats.cpp), which reads and writes game data through its globals. */
 void *runtime_image_base(void) { return image; }
+uint64_t runtime_image_size(void) { return image_bytes; }
 /* A variable in a writable patch range (a cave's data, e.g. the FOV scale of
  * tools/dw8_patches.py fov), or NULL when the patches loaded do not make it writable: for the
  * GPU side's menu, which sets it live. */
@@ -619,6 +650,7 @@ int main(int argc, char **argv) {
      * TCB needs one of the 64 TEB TLS slots before DLLs (Vulkan drivers) take them. */
     runtime_memory_reserve();
     runtime_thread_tcb_offset();
+    compat_keep_priority();
 #endif
     int cpu_only = 0, strict_imports = 0;
     unsigned timeout_seconds = 10;
@@ -792,6 +824,7 @@ int main(int argc, char **argv) {
         }
     }
     image = allocate(round_page(size));
+    image_bytes = size;
     uc_image_base = image;
     if ((uintptr_t)image+size>UINT64_C(0x80000000))
         printf("Warning: game image at %p ends above 2 GiB; Uncharted's 31-bit offset pointers need it lower\n",(void *)image);
@@ -849,6 +882,11 @@ int main(int argc, char **argv) {
     patch_eop_tick_wait(size);
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
+    /* UC_RED_ZONE=1: Windows writes exception records into the SysV red zone; faultable accesses
+     * of the game's functions that keep data there go through trampolines (src/redzone.cpp).
+     * After every load-time patch of the game's code, so the patched code is what it reads. */
+    ucport_red_zone_protect(argv[1], image, size, (const UcRedZoneSegment *)segments, ns);
+    { const char *zone=getenv("UC_RED_ZONE"); red_zone_meter=zone && !strcmp(zone,"probe"); }
 #endif
     protect(traps, round_page((import_count + 1) * 32), 5);
     protect(image, round_page(size), 0);
@@ -887,6 +925,7 @@ int main(int argc, char **argv) {
             if (result) fail("module initializer failed");
         }
     }
+    runtime_hangwatch_start(); /* UC_HANG_WATCH=1 / UC_DUMP_FILE only */
     ucgpu_startup_mark("entering the game's code");
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Standalone CPU regression checks: no game, Vulkan device or window required.
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -67,6 +68,53 @@ int main() {
     draw.vertices.first = INT32_MAX;
     draw.vertices.count = 2;
     assert(!overflow.Prepare(draw).store && overflow.stats.invalid == 2);
+
+    // Soldiers of one model (the same draw): matched by where they stand, not by their order.
+    {
+        const auto at = [](float x, float z) { return Place{true, {x, 0.0f, z}}; };
+        Draw soldier{.shader = 9, .geometry = 9, .index_count = 9, .instances = 1, .vertices = {0, 8}};
+        History crowd(1024);
+        crowd.NextFrame();
+        const auto a = crowd.Prepare(soldier, at(0, 0)), b = crowd.Prepare(soldier, at(200, 0)),
+                   c = crowd.Prepare(soldier, at(400, 0));
+        assert(a.store && b.store && c.store && !a.load && !b.load && !c.load);
+        crowd.NextFrame(); // the first one left the view, the others took a step
+        const auto b2 = crowd.Prepare(soldier, at(220, 0)), c2 = crowd.Prepare(soldier, at(390, 0));
+        assert(b2.load == b.store && c2.load == c.store); // by order they were a and b
+        crowd.NextFrame(); // another order, and a new one 150 cm from the nearest
+        const auto fresh = crowd.Prepare(soldier, at(240, 150));
+        const auto c3 = crowd.Prepare(soldier, at(380, 0)), b3 = crowd.Prepare(soldier, at(240, 0));
+        assert(!fresh.load && crowd.stats.strangers == 1);
+        assert(c3.load == c2.store && b3.load == b2.store);
+        crowd.NextFrame(); // a dash at an even pace goes on; a sudden jump of 5 m does not match
+        assert(crowd.Prepare(soldier, at(740, 0)).load == 0);
+        History dash(1024);
+        dash.NextFrame();
+        auto last = dash.Prepare(soldier, at(0, 0));
+        for (int i = 1; i < 8; ++i) { // speeding up by 60 cm per frame each frame
+            dash.NextFrame();
+            const auto now = dash.Prepare(soldier, at(30.0f * float(i * (i + 1)), 0));
+            assert(now.load == last.store);
+            last = now;
+        }
+        // Without a place: by order, as before.
+        crowd.NextFrame();
+        const auto plain = crowd.Prepare(soldier, Place{});
+        crowd.NextFrame();
+        assert(crowd.Prepare(soldier, Place{}).load == plain.store);
+
+        // The model blocks: rows of a rotation at row 6 (characters) or 5 (304 bytes).
+        std::array<float, 432> block{};
+        const float turned[12] = {0.0f, 0.0f, 1.0f, 12.0f, 0.0f, 1.0f, 0.0f, 34.0f, -1.0f, 0.0f, 0.0f, 56.0f};
+        std::copy_n(turned, 12, block.begin() + 24);
+        const auto big = PlaceOf(block.data(), 1728);
+        assert(big.valid && big.p[0] == 12.0f && big.p[1] == 34.0f && big.p[2] == 56.0f);
+        assert(!PlaceOf(block.data(), 304).valid && !PlaceOf(block.data(), 128).valid);
+        std::copy_n(turned, 12, block.begin() + 20);
+        assert(PlaceOf(block.data(), 304).valid);
+        block[21] = std::numeric_limits<float>::quiet_NaN();
+        assert(!PlaceOf(block.data(), 304).valid && !PlaceOf(nullptr, 1728).valid);
+    }
 
     // Small skeletons: history only while the bone palette changes (weapon spinning).
     History gated(1024);

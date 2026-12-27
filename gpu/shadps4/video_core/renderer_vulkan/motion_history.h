@@ -243,6 +243,39 @@ struct Draw {
     bool operator==(const Draw& rhs) const = default;
 };
 
+// dw8port: where a skinned draw stands in the world (centimetres), from the 3x4 matrices (rows,
+// translation in w) of its model block: the first bone. The three character shaders (blocks of
+// 640 bytes and more) keep them from row 6, the 304-byte block one matrix at row 5. Rows that
+// are no rotation (another shader's layout) give no place.
+struct Place {
+    bool valid{};
+    float p[3]{};
+};
+inline Place PlaceOf(const float* f, uint32_t bytes) {
+    const uint32_t row = bytes >= 640 ? 6 : 5;
+    if (!f || bytes < (row + 3) * 16) {
+        return {};
+    }
+    const float* m = f + row * 4;
+    const auto dot = [m](int a, int b) {
+        return m[a * 4] * m[b * 4] + m[a * 4 + 1] * m[b * 4 + 1] + m[a * 4 + 2] * m[b * 4 + 2];
+    };
+    const float n0 = dot(0, 0), n1 = dot(1, 1), n2 = dot(2, 2);
+    // Scales from 0.1 to 10; written so that NaN fails.
+    if (!(n0 > 0.01f && n0 < 100.0f && std::abs(n1 - n0) < 0.2f * n0 &&
+          std::abs(n2 - n0) < 0.2f * n0 && std::abs(dot(0, 1)) < 0.05f * n0 &&
+          std::abs(dot(0, 2)) < 0.05f * n0 && std::abs(dot(1, 2)) < 0.05f * n0)) {
+        return {};
+    }
+    const Place place{true, {m[3], m[7], m[11]}};
+    for (const float v : place.p) {
+        if (!(std::abs(v) < 1e6f)) {
+            return {};
+        }
+    }
+    return place;
+}
+
 // CPU bookkeeping shared with the regression test. Draw identity includes topology and
 // offsets: a reused index buffer or another submesh must never read uninitialised history.
 class History {
@@ -255,6 +288,8 @@ public:
     struct Stats {
         uint64_t draws{}, stored{}, loaded{}, unmatched{}, exhausted{}, invalid{}, still{};
         uint64_t loose{}; ///< matched without the vertex streams (cloth in alternating buffers)
+        uint64_t placed{};  ///< matched by where it stands (soldiers share one model)
+        uint64_t strangers{}; ///< same model last frame, but nobody near enough
     } stats;
 
     // A small skeleton (weapon, prop; most are static world pieces) only needs history
@@ -283,12 +318,85 @@ public:
         gate_previous.swap(gate_current);
         gate_current.clear();
         gate_occurrences.clear();
+        placed_previous.swap(placed_current);
+        placed_current.clear();
+        placed_heads_previous.swap(placed_heads);
+        placed_heads.clear();
         loose_previous.swap(loose_current);
         loose_current.clear();
         loose_previous_counts.swap(loose_counts);
         loose_counts.clear();
         ++frame;
         used = 0;
+    }
+
+    // dw8port: soldiers share one model, so their draws are identical and only their order told
+    // them apart: one entering or leaving the view handed every later one its neighbour's
+    // positions (vectors of up to 2132 pixels, soldiers dragged across the generated frames).
+    // Matched by place: the nearest of last frame's to where it was heading. How far off that
+    // may be: a change of pace within one frame, or a whole step for one seen only once.
+    static constexpr float NearKnown = 80.0f, NearNew = 100.0f; // centimetres
+
+    Allocation Prepare(const Draw& draw, const Place& place) {
+        if (!place.valid) {
+            return Prepare(draw);
+        }
+        ++stats.draws;
+        const uint64_t count = uint64_t(draw.vertices.count) * draw.instances;
+        if (!count || uint64_t(draw.vertices.first) + draw.vertices.count - 1 > INT32_MAX ||
+            uint64_t(draw.first_instance) + draw.instances > UINT32_MAX) {
+            ++stats.invalid;
+            return {};
+        }
+        Allocation result{0, 0, draw.vertices.count, draw.instances,
+                          draw.vertices.first, draw.first_instance};
+        const Key key{draw, 0};
+        Placed now{.place = place};
+        const auto* head = placed_heads_previous.find(key);
+        Placed* best = nullptr;
+        float best_distance = std::numeric_limits<float>::max();
+        for (uint32_t i = head ? *head : 0; i != 0; i = placed_previous[i - 1].next) {
+            Placed& was = placed_previous[i - 1];
+            if (was.taken) {
+                continue;
+            }
+            float distance = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                const float d = place.p[c] - was.place.p[c] - was.step[c];
+                distance += d * d;
+            }
+            const float limit = was.known ? NearKnown : NearNew;
+            if (distance < limit * limit && distance < best_distance) {
+                best = &was;
+                best_distance = distance;
+            }
+        }
+        if (best) {
+            best->taken = true;
+            now.known = true;
+            for (int c = 0; c < 3; ++c) {
+                now.step[c] = place.p[c] - best->place.p[c];
+            }
+            result.load = best->store;
+            ++stats.loaded;
+            ++stats.placed;
+        } else {
+            ++stats.unmatched;
+            stats.strangers += head ? 1 : 0;
+        }
+        if (count <= capacity - used) {
+            result.store = 1 + uint32_t(frame & 1) * capacity + used;
+            used += uint32_t(count);
+            now.store = result.store;
+            uint32_t& first = placed_heads[key];
+            now.next = first;
+            placed_current.push_back(now);
+            first = uint32_t(placed_current.size());
+            ++stats.stored;
+        } else {
+            ++stats.exhausted;
+        }
+        return result;
     }
 
     Allocation Prepare(const Draw& draw) {
@@ -356,7 +464,15 @@ private:
     };
     uint32_t capacity{}, used{};
     uint64_t frame{};
+    struct Placed {
+        Place place;
+        float step[3]{}; ///< moved since the frame before (when known)
+        uint32_t store{}, next{}; ///< next: 1 + index of the same model's previous one, 0 = none
+        bool known{}, taken{};
+    };
+    std::vector<Placed> placed_previous, placed_current;
     FlatMap<Key, uint32_t, Hash> previous, current, occurrences;
+    FlatMap<Key, uint32_t, Hash> placed_heads, placed_heads_previous;
     FlatMap<Key, uint32_t, Hash> loose_previous, loose_current, loose_counts, loose_previous_counts;
     struct GateHash {
         size_t operator()(const GateKey& key) const {

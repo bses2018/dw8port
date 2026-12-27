@@ -95,6 +95,11 @@ enum class Attribute : u64 {
     BaseVertex = 98,
     BaseInstance = 99,
     IsHelperInvocation = 100,
+    // ucport: from dw8xl-pc-port daa76bf (#19): unscaled raster pixel coordinate of FragCoord
+    // (x/y), for per-pixel dither/parity maths that must not follow the guest-coordinate scaling.
+    // Info::loads/stores grow by one entry; they are not in InfoPersistent (the part written to
+    // .meta files), so the cache and recipe layouts stay the same.
+    FragCoordRaw = 101,
     Max,
 };
 

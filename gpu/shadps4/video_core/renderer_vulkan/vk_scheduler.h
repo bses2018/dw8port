@@ -23,6 +23,7 @@
 #include "common/unique_function.h"
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
+#include "video_core/renderer_vulkan/vk_fence_hold.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 
@@ -834,6 +835,26 @@ public:
     /// may free memory the earlier fence then writes into (corrupted heap, guest fault).
     void WaitDeferredSignals();
 
+    /// dw8port (UC_SHARED_ORDER, vk_fence_hold.h): guest fences wait for the GPU when memory
+    /// shared with it was bound before them. The thread that records announces each fence in
+    /// stream order; `shared_tick` is 0 until shared memory was first bound
+    /// (BufferCache::SharedBoundTick). With the switch off and nothing held the token says
+    /// bypass and the caller signals as before.
+    using FenceHold = FenceHoldQueue<Semaphore>;
+    [[nodiscard]] FenceToken AnnounceFence(u64 shared_tick);
+    /// The queue; signals handed to the copy threads keep it alive past this scheduler.
+    [[nodiscard]] const std::shared_ptr<FenceHold>& GetFenceHold() const noexcept {
+        return fence_hold;
+    }
+    /// A held fence waits for work that is recorded but not submitted. Any thread.
+    [[nodiscard]] bool HeldFencesNeedFlush() const noexcept {
+        return fence_hold->NeedsFlush(CurrentTick());
+    }
+    /// The thread that records: submits if a held fence needs it, then waits until every
+    /// announced fence is written (bounded by the queue's watchdog). For the rare fence
+    /// that has to be written by this thread itself.
+    void DrainHeldFences();
+
     /// Whether a render pass with exactly this state is open.
     [[nodiscard]] bool IsRenderingWith(const RenderState& state) const {
         return is_rendering && render_state == state;
@@ -864,6 +885,11 @@ public:
     /// Returns the scheduler timeline semaphore.
     [[nodiscard]] Semaphore* GetWorkSemaphore() noexcept {
         return &work_semaphore;
+    }
+
+    /// dw8port: deferred operations (mostly frees) the GPU has not reached yet.
+    [[nodiscard]] size_t WaitingFrees() const noexcept {
+        return num_pending_ops.load(std::memory_order_relaxed);
     }
 
     /// Defers an operation until the gpu has reached the current cpu tick.
@@ -936,6 +962,7 @@ private:
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
     std::shared_ptr<std::atomic<u64>> deferred_signals_done =
         std::make_shared<std::atomic<u64>>(0);
+    std::shared_ptr<FenceHold> fence_hold; ///< dw8port (UC_SHARED_ORDER)
     // ucport: whether recorder_thread runs, read on every Record(). std::jthread::joinable()
     // compares thread ids, which on Windows (libc++ over winpthreads) costs two system calls.
     bool recording_threaded{false};

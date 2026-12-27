@@ -46,6 +46,9 @@ public:
     /// Waits for a tick to be hit on the GPU
     void Wait(u64 tick);
 
+    /// dw8port: as Wait(), for at most `timeout_ns`. True when the tick was hit. Any thread.
+    [[nodiscard]] bool WaitFor(u64 tick, u64 timeout_ns);
+
 protected:
     const Instance& instance;
     vk::UniqueSemaphore semaphore;    ///< Timeline semaphore.

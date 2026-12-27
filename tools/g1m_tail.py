@@ -12,7 +12,7 @@ as WO4's are, collapses into a stub and a thin line. Two fixes:
                   (changing them crashes at guest 0xb3e732), and the emptied body keeps its
                   vertices, only its tail triangles go.
 
-Formats: STATUS.md "NUNO CHAIN FORMAT DECODED". Cloth vertices live in the root bone's rest space.
+Cloth vertices live in the root bone's rest space.
 """
 import struct
 

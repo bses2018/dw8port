@@ -62,10 +62,14 @@ enum : std::uint64_t {
     /// (the used vertices only) and never re-protected (BufferCache::ObtainBuffer): the fire's
     /// particle pool stops faulting on every page every frame. Needs VertexRangeSync.
     StreamingVertexRanges = 1ull << 22,
-    /// dw8port (UC_PINNED_POOL=1, agents/fire_cost.md): the particle vertex pool's pages stay
+    /// dw8port (UC_PINNED_POOL=1): the particle vertex pool's pages stay
     /// writable and CPU modified and its draws copy their vertices into the stream buffer
     /// (BufferCache::ServePinned). Bit set: off (pinned pages return to the tracked path).
     PinnedVertexPool = 1ull << 31,
+    /// dw8port (UC_SHARED_ORDER): bit set = the fence hold is off while the game runs (live
+    /// before/after). All 64 bits are taken: this shares bit 31 with the pinned pool, which
+    /// only reads it when UC_PINNED_POOL=1 (an old experiment, never on by default).
+    SharedOrderOff = 1ull << 31,
     RecordPrefetch = 1ull << 32,
     TextureViewMemo = 1ull << 33,
     TextureBindHelper = 1ull << 34,
@@ -106,14 +110,107 @@ enum : std::uint64_t {
     RewalkTables = 1ull << 60,
     /// Hair investigation (debug, bit set = muted): highlight colours / ambient of hair draws.
     HairSpecular = 1ull << 61,
+    /// dw8port: bit set = empty stream-out jobs and their draws of no vertices run as before
+    /// (live before/after). Shares bit 61 with the hair debug, which needs UC_HAIR_DEBUG=1.
+    EmptyStreamOutOff = 1ull << 61,
     HairAmbient = 1ull << 62,
+    /// dw8port (UC_LATE_VBLANK): bit set = late flips do not count as vblanks (live
+    /// before/after). Shares bit 62 with the hair debug, which needs UC_HAIR_DEBUG=1.
+    LateVblankOff = 1ull << 62,
     HairKeyLight = 1ull << 63, ///< key light colour (words 148-150)
+    /// dw8port (UC_SHARED_ORDER=3): bit set = no copies of shared ranges after the scene (live
+    /// before/after). Shares bit 63 with the hair debug, which needs UC_HAIR_DEBUG=1.
+    LateCopiesOff = 1ull << 63,
+    /// dw8port: bit set = the pass ends after every heat haze draw, as before (live before/after).
+    /// Shares bit 28 with the frame generation HUD test.
+    HazePassOff = 1ull << 28,
     // Bits 20-29 are used as raw debug toggles by the camera/object motion and the upscaler.
 };
 inline bool Disabled(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations, __ATOMIC_RELAXED) & bit) != 0;
 }
 } // namespace UcToggle
+
+/// dw8port (UC_SHARED_ORDER): guest fences wait for the GPU when memory shared with it
+/// (UC_SHARED_BUFFERS) was bound before them (Vulkan::FenceHoldQueue).
+///   0  off: a fence is written when it is recorded (fire effects can flash white).
+///   1  a fence waits for the work submitted to the GPU before it (no extra submissions).
+///   2  a fence waits for the GPU to finish the shared-memory work recorded before it, and
+///      recorded work is submitted every SplitDraws() draws so that this wait stays short.
+///   3  as 2, but a fence waits only for the submission with the last recorded command that uses
+///      shared memory (BufferCache::SharedFenceTick), not for the passes after it (upscaler,
+///      post, HUD from private copies): the game goes on while the GPU finishes those. The default.
+namespace UcSharedOrder {
+inline int EnvMode() {
+    static const int mode = [] {
+        const char* env = std::getenv("UC_SHARED_ORDER");
+        const long value = env && env[0] ? std::strtol(env, nullptr, 10) : 3;
+        return static_cast<int>(value < 0 ? 0 : value > 3 ? 3 : value);
+    }();
+    return mode;
+}
+inline int Mode() {
+    if (UcToggle::Disabled(UcToggle::SharedOrderOff)) {
+        return 0;
+    }
+    const int mode = EnvMode();
+    return mode;
+}
+/// UC_SHARED_ORDER_SPLIT: draws per submission in mode 2 (50..100000; default 250).
+inline unsigned SplitDraws() {
+    static const unsigned draws = [] {
+        const char* env = std::getenv("UC_SHARED_ORDER_SPLIT");
+        const long value = env && env[0] ? std::strtol(env, nullptr, 10) : 250;
+        return static_cast<unsigned>(value < 50 ? 50 : value > 100000 ? 100000 : value);
+    }();
+    return draws;
+}
+/// UC_SHARED_ORDER_TIMEOUT_MS: a held fence is written after this long whatever the GPU did
+/// (10..2000; default 100).
+inline unsigned long long TimeoutNs() {
+    static const unsigned long long ns = [] {
+        const char* env = std::getenv("UC_SHARED_ORDER_TIMEOUT_MS");
+        const long value = env && env[0] ? std::strtol(env, nullptr, 10) : 100;
+        return static_cast<unsigned long long>(value < 10 ? 10 : value > 2000 ? 2000 : value) *
+               1000000ull;
+    }();
+    return ns;
+}
+/// UC_SHARED_ORDER_IDLE=0: GPU idle is signalled without waiting for held fences.
+inline bool IdleDrain() {
+    static const bool drain = [] {
+        const char* env = std::getenv("UC_SHARED_ORDER_IDLE");
+        return !(env && env[0] == '0');
+    }();
+    return drain;
+}
+/// Shared regions exist (set by the buffer cache): mode 2 splits submissions only then.
+inline std::atomic<bool> regions{false};
+/// Mode 3, the recording thread: the scene's draws were submitted on their own before the
+/// upscaler (TemporalUpscaler::OnDispatch), so a fence after them does not wait for the upscaler
+/// and the HUD, unless those use shared memory: small ranges are copied from then on
+/// (BufferCache::ObtainBuffer), as they were before sharing. Ends with the next scene.
+inline bool scene_submitted = false;
+/// Per 5 s: scenes submitted, late ranges copied, late ranges still shared and the largest.
+inline std::atomic<std::uint64_t> scene_submits{0}, late_copied{0}, late_shared{0},
+    late_shared_max{0};
+/// Why late ranges stayed shared: written by the draw, a GPU write to them still to finish, or
+/// larger than a copy may be. And submissions made after such a use (at most two per scene).
+inline std::atomic<std::uint64_t> late_written{0}, late_pending{0}, late_big{0}, late_flushes{0};
+/// Of late_pending: marked GPU-written by the page tracking / owned by an image. And draws after
+/// the scene whose shader reads guest memory through the page table (no copy can replace that).
+inline std::atomic<std::uint64_t> late_tracked{0}, late_image{0}, late_table{0};
+inline unsigned scene_late_flushes = 0; ///< recording thread
+/// UC_LATE_COPIES=1: draws after the scene get copies of shared ranges (default off: no gain
+/// was measured).
+inline bool LateCopies() {
+    static const bool on = [] {
+        const char* env = std::getenv("UC_LATE_COPIES");
+        return env && env[0] == '1';
+    }();
+    return on && !UcToggle::Disabled(UcToggle::LateCopiesOff);
+}
+} // namespace UcSharedOrder
 
 namespace UcStats {
 /// Guest writes caught by page protection, and pages currently left unprotected as hot.

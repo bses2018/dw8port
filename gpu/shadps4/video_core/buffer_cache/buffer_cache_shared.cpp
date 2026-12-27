@@ -31,9 +31,15 @@
 // OverlapsShared (also stage A while stage B records) and the hot readback helper thread.
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include "common/alignment.h"
 #include "core/memory.h"
@@ -58,7 +64,7 @@ constexpr size_t MaxNotedWrites = 8192;
 constexpr u64 HotMs = 5000;
 /// A range that was dropped or could not be imported is not shared again for this long.
 constexpr u64 RefuseMs = 20000;
-/// Vertex candidates (UC_SHARED_BUFFERS=2): the pinned pool's earlier detection test, which
+/// Vertex candidates (UC_SHARED_BUFFERS=2): the pinned pool's test, which
 /// found the ring: faulting in VertexHits windows at least VertexHitMs apart.
 constexpr u32 VertexHits = 6;
 constexpr u64 VertexHitMs = 80;
@@ -72,7 +78,258 @@ u64 EnvNumber(const char* name, u64 fallback) {
 unsigned long long Ull(u64 value) {
     return static_cast<unsigned long long>(value);
 }
+
+/// dw8port (UC_SHARED_CHECK): change detection only, over memory another thread may write.
+u64 CheckHash(const u8* data, u32 size) {
+    u64 hash = 0x9E3779B97F4A7C15ull ^ size;
+    u32 at = 0;
+    for (; at + 8 <= size; at += 8) {
+        u64 word;
+        std::memcpy(&word, data + at, 8);
+        hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
+        hash ^= hash >> 32;
+    }
+    if (at < size) {
+        u64 word = 0;
+        std::memcpy(&word, data + at, size - at);
+        hash = (hash ^ word) * 0xFF51AFD7ED558CCDull;
+        hash ^= hash >> 32;
+    }
+    return hash;
+}
 } // namespace
+
+// dw8port (UC_SHARED_CHECK=1): does the game rewrite shared memory before the GPU has finished
+// the submission that reads it? Read-only bindings of shared memory are sampled when they are
+// recorded (the bytes the draw reads, hashed through the backing view: no faults). A thread
+// hashes them again every ~0.5 ms until the GPU timeline has reached their tick:
+//  - changed, and afterwards the tick is still not reached: rewritten in flight (counted as
+//    "before the GPU finished"; "before it was submitted" when the tick was not even with the
+//    GPU when the look began);
+//  - changed when the tick is already reached: rewritten after (allowed);
+//  - changes overlapping a recent GPU-written binding or a write of the port itself (fence
+//    labels, DMA, WriteData) are counted apart: the game is not the writer.
+// Works with the fence hold off or on: off shows the race, on has to show none.
+struct BufferCache::SharedCheck {
+    using Clock = std::chrono::steady_clock;
+    struct Sample {
+        const u8* host;
+        VAddr address;
+        u32 size;   ///< of the range the draw reads
+        u32 hashed; ///< bytes hashed (its start)
+        u64 hash;
+        u64 tick;
+        u64 shader;
+        Clock::time_point at;
+        char kind;
+    };
+    struct Offender {
+        VAddr address;
+        u32 size;
+        u64 shader;
+        float ms;
+        char kind;
+        bool unsubmitted;
+    };
+    static constexpr u32 MaxHashed = 64u << 10;
+    static constexpr size_t MaxPending = 16384;
+
+    explicit SharedCheck(Vulkan::Semaphore* timeline_) : timeline{timeline_} {
+        thread = std::thread([this] { Run(); });
+    }
+    ~SharedCheck() {
+        stop.store(true, std::memory_order_release);
+        thread.join();
+    }
+
+    void Run() {
+        std::vector<Sample> work;
+        std::vector<u64> seen;
+        while (!stop.load(std::memory_order_acquire)) {
+            // A short, exact pause: the tick of the next submission is not reached before it
+            // is submitted (sleep_for is as coarse as the system timer on Windows).
+            (void)timeline->WaitFor(timeline->CurrentTick(), 300'000);
+            {
+                std::scoped_lock lk{mutex};
+                work.insert(work.end(), pending.begin(), pending.end());
+                pending.clear();
+            }
+            if (work.empty()) {
+                continue;
+            }
+            // The next submission signals this tick: samples at or above it are not with the
+            // GPU yet.
+            const u64 unsubmitted_from = timeline->CurrentTick();
+            seen.resize(work.size());
+            for (size_t i = 0; i < work.size(); ++i) {
+                seen[i] = CheckHash(work[i].host, work[i].hashed);
+            }
+            const auto now = Clock::now();
+            timeline->Refresh(); // after the look: "not reached" below holds for the whole look
+            size_t kept = 0;
+            for (size_t i = 0; i < work.size(); ++i) {
+                const Sample& s = work[i];
+                const bool reached = timeline->IsFree(s.tick);
+                const bool differs = seen[i] != s.hash;
+                if (!differs && !reached) {
+                    work[kept++] = s;
+                    continue;
+                }
+                if (!differs) {
+                    same.fetch_add(1, std::memory_order_relaxed);
+                } else if (Overlaps(s)) {
+                    // The GPU or the port itself (fence labels, DMA, WriteData) writes here.
+                    gpu_changed.fetch_add(1, std::memory_order_relaxed);
+                } else if (reached) {
+                    after.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    const bool unsubmitted = s.tick >= unsubmitted_from;
+                    in_flight.fetch_add(1, std::memory_order_relaxed);
+                    if (unsubmitted) {
+                        in_flight_unsubmitted.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    (s.kind == 'V' ? in_flight_vertex : s.kind == 'I' ? in_flight_index
+                                                                      : in_flight_buffer)
+                        .fetch_add(1, std::memory_order_relaxed);
+                    std::scoped_lock lk{mutex};
+                    if (num_offenders < offenders.size()) {
+                        offenders[num_offenders++] = {
+                            s.address, s.size, s.shader,
+                            std::chrono::duration<float, std::milli>(now - s.at).count(), s.kind,
+                            unsubmitted};
+                    }
+                }
+            }
+            work.resize(kept);
+        }
+    }
+
+    [[nodiscard]] bool Overlaps(const Sample& s) {
+        std::scoped_lock lk{mutex};
+        for (const auto& [begin, end] : gpu_writes) {
+            if (s.address < end && begin < s.address + s.hashed) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Vulkan::Semaphore* timeline;
+    std::mutex mutex; ///< pending, offenders, gpu_writes
+    std::vector<Sample> pending;
+    std::array<Offender, 6> offenders{};
+    u32 num_offenders = 0;
+    std::atomic<u64> sampled{0}, same{0}, after{0}, in_flight{0}, in_flight_unsubmitted{0},
+        in_flight_vertex{0}, in_flight_index{0}, in_flight_buffer{0}, gpu_changed{0},
+        overflow{0}, skipped_large{0};
+    /// Recent writes that are not the game's: GPU-written bindings of shared memory, and the
+    /// port's own writes in stream order (fence labels, DMA, WriteData).
+    std::array<std::pair<VAddr, VAddr>, 2048> gpu_writes{};
+    u32 gpu_write_at = 0;
+    std::atomic<bool> stop{false};
+    std::thread thread;
+};
+
+void BufferCache::SharedCheckGpuWrite(VAddr device_addr, u64 size) {
+    if (!shared_check) {
+        return;
+    }
+    auto& check = *shared_check;
+    std::scoped_lock lk{check.mutex};
+    check.gpu_writes[check.gpu_write_at++ % check.gpu_writes.size()] = {device_addr,
+                                                                         device_addr + size};
+}
+
+void BufferCache::SharedCheckSample(VAddr device_addr, u32 size, VAddr sync_addr, u64 sync_size) {
+    auto& check = *shared_check;
+    const char kind = std::exchange(check_kind, '?');
+    const u64 shader = std::exchange(check_shader, 0);
+    const bool narrowed = sync_size != 0 && sync_addr >= device_addr &&
+                          sync_addr + sync_size <= device_addr + size;
+    if (narrowed && check_forced != 0) {
+        --check_forced; // a draw chosen by SharedCheckWantsRange
+    } else if (++check_count % check_every != 0) {
+        return;
+    }
+    const VAddr address = narrowed ? sync_addr : device_addr;
+    const u64 length = narrowed ? sync_size : size;
+    if (!narrowed && length > SharedCheck::MaxHashed) {
+        // A ring bound to its end: its tail is always being rewritten, which proves nothing.
+        check.skipped_large.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    SharedCheck::Sample sample{};
+    sample.host = shared_bound_host + (address - device_addr);
+    sample.address = address;
+    sample.size = static_cast<u32>(std::min<u64>(length, ~u32{0}));
+    sample.hashed = static_cast<u32>(std::min<u64>(length, SharedCheck::MaxHashed));
+    sample.tick = scheduler.CurrentTick();
+    sample.shader = shader;
+    sample.kind = kind;
+    sample.hash = CheckHash(sample.host, sample.hashed);
+    sample.at = SharedCheck::Clock::now();
+    {
+        std::scoped_lock lk{check.mutex};
+        if (check.pending.size() >= SharedCheck::MaxPending) {
+            check.overflow.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        check.pending.push_back(sample);
+    }
+    check.sampled.fetch_add(1, std::memory_order_relaxed);
+}
+
+void BufferCache::PrintSharedCheck() {
+    auto& check = *shared_check;
+    const auto take = [](std::atomic<u64>& counter) {
+        return Ull(counter.exchange(0, std::memory_order_relaxed));
+    };
+    std::array<SharedCheck::Offender, 6> offenders;
+    u32 num_offenders = 0;
+    {
+        std::scoped_lock lk{check.mutex};
+        offenders = check.offenders;
+        num_offenders = std::exchange(check.num_offenders, 0);
+    }
+    const auto sampled = take(check.sampled);
+    if (sampled == 0) {
+        return;
+    }
+    const auto in_flight = take(check.in_flight);
+    std::printf("Shared check (fence order %d): %llu read-only shared ranges sampled (1 in %u); "
+                "REWRITTEN BEFORE THE GPU FINISHED their submission: %llu (%llu before it was "
+                "even submitted; vertices %llu, indices %llu, buffers %llu); rewritten after: "
+                "%llu; unchanged: %llu; changed where the GPU or the port writes (not judged): "
+                "%llu; not sampled: %llu large unnarrowed, %llu queue full\n",
+                UcSharedOrder::Mode(), sampled, check_every, in_flight,
+                take(check.in_flight_unsubmitted), take(check.in_flight_vertex),
+                take(check.in_flight_index), take(check.in_flight_buffer), take(check.after),
+                take(check.same), take(check.gpu_changed),
+                take(check.skipped_large), take(check.overflow));
+    for (u32 i = 0; i < num_offenders; ++i) {
+        const auto& o = offenders[i];
+        std::printf("  rewritten in flight: %#llx +%u, %s, shader %#llx, seen %.1f ms after the "
+                    "binding%s\n",
+                    Ull(o.address), o.size,
+                    o.kind == 'V' ? "vertices" : o.kind == 'I' ? "indices"
+                                             : o.kind == 'B' ? "buffer" : "other",
+                    Ull(o.shader), o.ms, o.unsubmitted ? ", not yet submitted" : "");
+    }
+}
+
+void BufferCache::NoteSharedUse() {
+    if (has_shared.load(std::memory_order_relaxed)) {
+        shared_bound_tick = scheduler.CurrentTick();
+        shared_use_open = true;
+    }
+}
+
+void BufferCache::NoteSharedTableUse() {
+    NoteSharedUse();
+    if (UcSharedOrder::scene_submitted) {
+        UcSharedOrder::late_table.fetch_add(1, std::memory_order_relaxed);
+    }
+}
 
 void BufferCache::InitSharedBuffers() {
     int mode = static_cast<int>(std::min<u64>(EnvNumber("UC_SHARED_BUFFERS", 2), 2));
@@ -111,6 +368,8 @@ void BufferCache::InitSharedBuffers() {
     if (const char* reads = std::getenv("UC_SHARED_READS"); reads && reads[0] == '1') {
         shared_reads = true;
     }
+    // dw8port: on by default (fire test: no shared-buffer warm-up readback storm);
+    // UC_SHARED_RANGE_HITS=0 restores the first-page-only hit count.
     if (const char* hits = std::getenv("UC_SHARED_RANGE_HITS"); hits && hits[0] == '0') {
         share_range_hits = false;
     } else {
@@ -122,6 +381,24 @@ void BufferCache::InitSharedBuffers() {
     }
     share_tracking = shared_mode != 0 || hot_readbacks;
     if (shared_mode != 0) {
+        // dw8port (UC_SHARED_ORDER / UC_SHARED_CHECK)
+        std::printf("Shared buffers: fence order UC_SHARED_ORDER=%d (0 fences written when "
+                    "recorded; 1 after the work already submitted; 2 after the GPU finished the "
+                    "shared-memory work before them, a submission every %u draws; 3 only after the "
+                    "last shared use); watchdog %llu "
+                    "ms; toggle bit 31 = off while running\n",
+                    UcSharedOrder::EnvMode(), UcSharedOrder::SplitDraws(),
+                    Ull(UcSharedOrder::TimeoutNs() / 1000000));
+        if (const char* check = std::getenv("UC_SHARED_CHECK"); check && check[0] == '1') {
+            check_every = static_cast<u32>(
+                std::clamp<u64>(EnvNumber("UC_SHARED_CHECK_EVERY", 4), 1, 1024));
+            shared_check = std::make_shared<SharedCheck>(scheduler.GetWorkSemaphore());
+            shared_check_on = true;
+            std::printf("Shared check: on (UC_SHARED_CHECK=1): 1 in %u read-only bindings of "
+                        "shared memory is hashed when recorded and again until the GPU has "
+                        "finished its submission\n",
+                        check_every);
+        }
         std::printf("Shared buffers: on (UC_SHARED_BUFFERS=%d: GPU-written buffers the CPU "
                     "%s%s; after %u hits; regions up to %llu MB; import alignment %llu, "
                     "block %u; UC_SHARED_SYNC=%d)\n",
@@ -188,9 +465,10 @@ void BufferCache::NoteHotCpuAccess(VAddr address, u64 size, bool is_write) {
     bool counted = false;
     // Page granularity, as the tracking: the write often lands just before the binding.
     const VAddr page = address & ~VAddr{0xfff};
-    // The pages of the whole written range (UC_SHARED_RANGE_HITS): a guest memcpy seen by the
-    // copy hook covers many bindings; with only its first page looked at, a ring the guest
-    // fills with large copies could take up to a minute of readbacks to be shared.
+    // dw8port (UC_SHARED_RANGE_HITS): the pages of the whole written range (a guest memcpy
+    // seen by the copy hook covers many bindings; only its first page was looked at, so a
+    // ring the guest fills with large copies took up to a minute of readbacks to be shared).
+    // Off: the first page, as before.
     const VAddr last_page = share_range_hits && is_write && size > 1
                                 ? (address + std::min<u64>(size, MaxNotedWrite) - 1) & ~VAddr{0xfff}
                                 : page;
@@ -363,7 +641,7 @@ void BufferCache::PrintShareStats() {
                 "written/s); CPU accesses on GPU-written bindings not shared: %.0f writes/s, "
                 "%.0f reads/s; requests %llu from those, %llu vertex; shared "
                 "%llu, refused %llu, dropped %llu; fence syncs %llu; hot readbacks %.0f/s %.2f "
-                "MB/s, %zu hot ranges\n",
+                "MB/s, %zu hot ranges",
                 regions, written_regions, bytes / 1e6, (st.bindings - st.last_bindings) / seconds,
                 (st.written - st.last_written) / seconds,
                 (write_hits - st.last_write_hits) / seconds,
@@ -371,6 +649,58 @@ void BufferCache::PrintShareStats() {
                 Ull(st.requests_vertex), Ull(st.made), Ull(st.refused), Ull(st.dropped),
                 Ull(st.syncs), (st.readbacks - st.last_readbacks) / seconds,
                 (st.readback_bytes - st.last_readback_bytes) / seconds / 1e6, hot);
+    {
+        // dw8port (UC_SHARED_ORDER): the fence hold, in these 5 s.
+        auto& hold = scheduler.GetFenceHold()->stats;
+        const u64 held = hold.held.load(std::memory_order_relaxed);
+        const u64 at_once = hold.inline_runs.load(std::memory_order_relaxed);
+        const u64 hold_ns = hold.hold_ns.load(std::memory_order_relaxed);
+        const u64 timeouts = hold.timeouts.load(std::memory_order_relaxed);
+        const u64 lost = hold.lost.load(std::memory_order_relaxed) +
+                         hold.late.load(std::memory_order_relaxed);
+        const u64 flushes = hold.flushes.load(std::memory_order_relaxed);
+        const u64 drains = hold.drains.load(std::memory_order_relaxed);
+        const u64 max_ns = hold.max_hold_ns.exchange(0, std::memory_order_relaxed);
+        if (UcSharedOrder::EnvMode() != 0 || held != st.last_held) {
+            const u64 d_held = held - st.last_held;
+            std::printf("; fence order %d: %llu fences held for the GPU, %llu written at once; "
+                        "held %.1f ms in all, avg %.2f ms, max %.2f ms; %llu written by the "
+                        "watchdog, %llu lost or late; %llu extra submissions, %llu drains; %llu "
+                        "held after the last shared binding was done",
+                        UcSharedOrder::Mode(), Ull(d_held), Ull(at_once - st.last_inline),
+                        (hold_ns - st.last_hold_ns) / 1e6,
+                        d_held ? (hold_ns - st.last_hold_ns) / 1e6 / d_held : 0.0, max_ns / 1e6,
+                        Ull(timeouts - st.last_timeouts), Ull(lost - st.last_lost),
+                        Ull(flushes - st.last_flushes), Ull(drains - st.last_drains),
+                        Ull(hold.held_past_shared.exchange(0, std::memory_order_relaxed)));
+            std::printf("; scene submitted alone %llu times, after it %llu shared ranges copied, "
+                        "%llu still shared (largest %llu bytes; %llu written, %llu with a GPU write "
+                        "pending, %llu too large, %llu marked GPU-written, %llu images; %llu page "
+                        "table reads), %llu submissions after them",
+                        Ull(UcSharedOrder::scene_submits.exchange(0)),
+                        Ull(UcSharedOrder::late_copied.exchange(0)),
+                        Ull(UcSharedOrder::late_shared.exchange(0)),
+                        Ull(UcSharedOrder::late_shared_max.exchange(0)),
+                        Ull(UcSharedOrder::late_written.exchange(0)),
+                        Ull(UcSharedOrder::late_pending.exchange(0)),
+                        Ull(UcSharedOrder::late_big.exchange(0)),
+                        Ull(UcSharedOrder::late_tracked.exchange(0)),
+                        Ull(UcSharedOrder::late_image.exchange(0)),
+                        Ull(UcSharedOrder::late_table.exchange(0)),
+                        Ull(UcSharedOrder::late_flushes.exchange(0)));
+        }
+        st.last_held = held;
+        st.last_inline = at_once;
+        st.last_hold_ns = hold_ns;
+        st.last_timeouts = timeouts;
+        st.last_lost = lost;
+        st.last_flushes = flushes;
+        st.last_drains = drains;
+    }
+    std::printf("\n");
+    if (shared_check_on) {
+        PrintSharedCheck();
+    }
     std::fflush(stdout);
     st.last_requests = requests;
     st.last_write_hits = write_hits;
@@ -402,6 +732,16 @@ bool BufferCache::OverlapsShared(VAddr device_addr, u64 size, bool gpu_written_o
     return false;
 }
 
+bool BufferCache::InsideSharedSlow(VAddr device_addr, u64 size) {
+    if (device_addr >= shared_hi.load(std::memory_order_relaxed) ||
+        device_addr + size <= shared_lo.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    std::scoped_lock lock{shared_mutex};
+    const auto it = shared_regions.upper_bound(device_addr);
+    return it != shared_regions.begin() && device_addr + size <= std::prev(it)->second.end;
+}
+
 std::optional<std::pair<const Buffer*, u64>> BufferCache::SharedBinding(VAddr device_addr,
                                                                        u64 size,
                                                                        bool is_written) {
@@ -420,8 +760,13 @@ std::optional<std::pair<const Buffer*, u64>> BufferCache::SharedBinding(VAddr de
                     if (device_addr + size <= prev->second.end) {
                         ++share_stats.bindings;
                         shared_bound = true;
+                        shared_use_open = true;
+                        // dw8port (UC_SHARED_ORDER / UC_SHARED_CHECK)
+                        shared_bound_tick = scheduler.CurrentTick();
+                        shared_bound_host = prev->second.host + (device_addr - prev->first);
                         if (is_written) {
                             ++share_stats.written;
+                            NotePendingSharedWrite(device_addr, device_addr + size);
                             if (!prev->second.gpu_written) {
                                 prev->second.gpu_written = true;
                                 has_shared_gpu.store(true, std::memory_order_relaxed);
@@ -478,6 +823,7 @@ void BufferCache::UpdateSharedBounds() {
     shared_hi.store(hi, std::memory_order_relaxed);
     has_shared_gpu.store(gpu, std::memory_order_relaxed);
     has_shared.store(!shared_regions.empty(), std::memory_order_relaxed);
+    UcSharedOrder::regions.store(!shared_regions.empty(), std::memory_order_relaxed);
 }
 
 void BufferCache::DownloadForShare(const Buffer* arena, VAddr start, u64 size) {

@@ -29,7 +29,7 @@ preset from W x H; what it leaves at 16:9 is:
   The movie caves (a 1920x1080 quad for a full-size target) are unchanged: centred they pillarbox.
 
 Caves live in the zero padding after the movie caves (UW_AREA); each site's original bytes are
-checked. See work/agents/ultrawide.md.
+checked.
 """
 import math
 import struct

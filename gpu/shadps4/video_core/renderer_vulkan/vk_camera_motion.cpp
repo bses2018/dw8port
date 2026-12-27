@@ -214,6 +214,16 @@ float CameraMotion::Near() const noexcept {
     return -current.proj[3] / current.proj[2];
 }
 
+float CameraMotion::Far() const noexcept {
+    // depth = zs + zo / z is 1 at the far plane.
+    const float denominator = 1.0f - current.proj[2];
+    if (current.proj[2] == 0.0f || denominator == 0.0f) {
+        return 0.0f;
+    }
+    const float far_plane = current.proj[3] / denominator;
+    return far_plane > Near() ? far_plane : 0.0f;
+}
+
 bool CameraMotion::IsVelocityShader(u64 ps_hash) const noexcept {
     return std::find(velocity_shaders.begin(), velocity_shaders.end(), u64(u32(ps_hash))) !=
            velocity_shaders.end();
@@ -293,6 +303,15 @@ std::array<std::array<float, 4>, 3> CameraMotion::TaaDepthParameters() const noe
             {transform[8], transform[9], transform[10], transform[11]}};
 }
 
+UiLabels::Cameras CameraMotion::LabelCameras() const noexcept {
+    return {
+        .reproject = Multiply(previous.view, current.inv_view),
+        .proj = current.proj,
+        .prev_proj = previous.proj,
+        .valid = !velocity_mode && current.valid && previous.valid,
+    };
+}
+
 vk::ImageView CameraMotion::ObjectMotionView() const noexcept {
     return object_motion && object_motion->AttachmentEnabled() ? object_motion->View()
                                                                : vk::ImageView{};
@@ -310,10 +329,14 @@ bool CameraMotion::HairMaskEnabled() const noexcept {
 
 void CameraMotion::RecordMotion(vk::CommandBuffer cmdbuf, vk::ImageView depth_view,
                                 vk::ImageView motion_view, vk::ImageView hair_view, u32 width,
-                                u32 height) {
+                                u32 height, bool objects) {
+    // dw8port: `objects`: the characters' own motion too (frame generation asks for it). The
+    // anti-aliasing only with object_motion=1 or, live, UC_TOGGLE_FILE bit 54.
+    objects = objects || UcSettings::Get().object_motion || HairMaskEnabled() ||
+              UcToggle::Disabled(UcToggle::TaaFilter);
     bool object_valid = false;
     const vk::ImageView object_view =
-        object_motion && object_motion->AttachmentEnabled() && !velocity_mode
+        objects && object_motion && object_motion->AttachmentEnabled() && !velocity_mode
             ? object_motion->PrepareRead(cmdbuf, width, height, object_valid)
             : depth_view;
     const float hair_strength =
@@ -343,7 +366,9 @@ void CameraMotion::RecordMotion(vk::CommandBuffer cmdbuf, vk::ImageView depth_vi
               .jitter = jitter,
               .previous_jitter = previous_jitter,
               .mode = object_valid ? 1u : 0u,
-              .gpu_camera = GpuCameraBits(),
+              // Bit 2: no guard on the objects' vectors (test: toggle bit 23, with the old
+              // matching, vk_object_motion.cpp).
+              .gpu_camera = GpuCameraBits() | (UcToggle::Disabled(1u << 23) ? 4u : 0u),
               .hair_strength = hair_strength,
           };
     const vk::DescriptorImageInfo depth_info{.imageView = depth_view,

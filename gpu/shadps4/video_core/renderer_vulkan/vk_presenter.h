@@ -15,6 +15,7 @@
 #include "video_core/renderer_vulkan/host_passes/fsr_pass.h"
 #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
 #include "video_core/renderer_vulkan/vk_frame_generation.h"
+#include "video_core/renderer_vulkan/vk_hdr.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -52,6 +53,9 @@ struct Frame {
     };
     std::array<Generated, FrameGenerator::MaxGenerated> generated{};
     u32 generated_count{};
+    /// dw8port: without generated frames while frame generation runs (menus, movies): the frame
+    /// is shown this many times more, so the display keeps its rate.
+    u32 repeats{};
 };
 
 enum SchedulerType {
@@ -88,6 +92,11 @@ public:
     }
 
     void SetHDR(bool enable) {
+        // dw8port: with the port's own HDR output the swapchain stays HDR10 whatever the game
+        // asks for (it never does), and frames are composed by vk_hdr.
+        if (hdr_output_on) {
+            return;
+        }
         if (!IsHDRSupported()) {
             return;
         }
@@ -125,7 +134,8 @@ private:
     /// ucport: blits `image` (General layout) into a swapchain image with the overlay and
     /// presents it. `last`: the game frame itself, which also signals the frame's fence.
     /// False when the swapchain could not give an image.
-    bool PresentImage(Frame* frame, vk::Image image, bool last);
+    /// dw8port: `view` of `image` (HDR output samples it; the SDR path blits the image).
+    bool PresentImage(Frame* frame, vk::Image image, vk::ImageView view, bool last);
 
     void SetExpectedGameSize(s32 width, s32 height);
 
@@ -140,6 +150,9 @@ private:
     HostPasses::FsrPass::Settings fsr_settings{};
     HostPasses::PostProcessingPass::Settings pp_settings{};
     HostPasses::PostProcessingPass pp_pass;
+    bool hdr_output_on{};     ///< dw8port: UcHdr::Active() (HDR10 output, vk_hdr.h)
+    HdrCompose hdr_compose;   ///< GPU thread
+    HdrOutput hdr_output;     ///< present thread
     AmdGpu::Liverpool* liverpool;
     Scheduler draw_scheduler;
     std::deque<u64> recent_frame_ticks; ///< ucport: UC_FRAMES_AHEAD bound (PrepareFrame)
@@ -160,6 +173,7 @@ private:
     /// ucport: frame generation, and the interval of the game's frames its frames are paced
     /// in (present thread).
     std::unique_ptr<FrameGenerator> frame_generator;
+    u32 last_generated = 1; ///< dw8port: frames made for the last game frame that had any
     /// The game's picture before its UI, through the same passes as the frame.
     Frame hudless_frame{};
     std::chrono::steady_clock::time_point last_game_present{};

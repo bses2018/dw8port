@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// dw8port extras (work/agents/extras.md): achievement notices over the game (the PS4's trophies,
+// dw8port extras: achievement notices over the game (the PS4's trophies,
 // recorded by src/runtime_achievements.c), Discord Rich Presence over Discord's local IPC pipe,
 // and the save-backup count the runtime reads at start (src/runtime_savebackup.c). Every one is
 // off by default; dw8port.ini keys (menu: GAME tab):

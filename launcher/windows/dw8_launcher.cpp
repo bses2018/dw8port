@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
@@ -56,18 +57,18 @@ using namespace dw8l;
 
 namespace {
 
-constexpr const char* kVersion = "0.1";
+constexpr const char* kVersion = "0.2.0";
 constexpr int kFontBold = 101, kFontMedium = 102, kFontText = 103;  // RCDATA (dw8_launcher.rc)
 
 // ---------------------------------------------------------------------------------------------
-// Colours: black lacquer, crimson and gold.
+// Colours: the game's menus: black field, dark steel, silver and its orange (dw8_launcher_look.inc).
 
 constexpr ImU32 C(int r, int g, int b, int a = 255) { return IM_COL32(r, g, b, a); }
-const ImU32 kBg = C(13, 10, 9), kPanel = C(21, 16, 14), kCard = C(29, 22, 19), kCardLine = C(62, 45, 34);
-const ImU32 kCrimson = C(168, 35, 27), kCrimsonHi = C(196, 46, 34), kCrimsonDark = C(96, 20, 16);
-const ImU32 kGold = C(217, 180, 95), kGoldDim = C(150, 120, 60);
-const ImU32 kText = C(239, 230, 214), kMuted = C(168, 156, 138), kOk = C(127, 191, 106), kBad = C(224, 96, 79),
-            kWarn = C(224, 169, 79);
+const ImU32 kBg = C(9, 7, 7), kCardLine = C(66, 58, 52);
+const ImU32 kCrimson = C(172, 84, 34), kCrimsonHi = C(206, 108, 48);  // a pressed or chosen button
+const ImU32 kGold = C(250, 165, 60), kGoldDim = C(168, 112, 52);
+const ImU32 kText = C(222, 218, 210), kMuted = C(162, 157, 149), kOk = C(134, 196, 112), kBad = C(232, 98, 78),
+            kWarn = C(240, 184, 84);
 ImVec4 V(ImU32 c) { return ImGui::ColorConvertU32ToFloat4(c); }
 
 // ---------------------------------------------------------------------------------------------
@@ -129,7 +130,7 @@ struct App {
     // NVIDIA DLSS: the bridge (ucport_dlss.dll) ships with the port; NVIDIA's runtime is
     // downloaded from NVIDIA only after the player accepts NVIDIA's license.
     bool dlss_bridge = false, dlss_fg_installed = false;
-    // DW8 uses DLSS only as DLAA (frame generation is off in this port): nvngx_dlss.dll only.
+    // nvngx_dlss.dll (DLAA) and, with the box ticked, nvngx_dlssg.dll (frame generation).
     bool dlss_dialog = false, dlss_accept = false, dlss_fg = false;
     std::atomic<bool> dlss_busy{false};
     std::atomic<bool> dlss_cancel{false};
@@ -273,6 +274,8 @@ void DrawCover(ImDrawList* d, const Texture& t, ImVec2 a, ImVec2 b, ImU32 tint =
     d->AddImage(Tex(t), a, b, uv0, uv1, tint);
 }
 
+#include "dw8_launcher_look.inc"
+
 // ---------------------------------------------------------------------------------------------
 // Files
 
@@ -296,7 +299,7 @@ void SetGame(const std::string& key, const std::string& value) {
     if (g.game_ini.Get(key, "\x01") == value) return;
     g.game_ini.Set(key, value);
     if (g.readonly) return;
-    g.game_ini.Save("# dw8port settings (in-game menu: Insert)");
+    g.game_ini.Save("# dw8port settings (in-game menu: F10 or L3+R3)");
     g.game_ini_time = FileTimeOf(g.paths.Ini());
 }
 
@@ -961,7 +964,18 @@ void RunPython(std::vector<std::wstring> args, std::vector<std::string>* out) {
     });
 }
 
+bool DlcImporting();  // dw8_launcher_dlc.inc
+bool PcSaveBusy();    // dw8_launcher_saves.inc
+
 void StartGame() {
+    if (DlcImporting()) {
+        AddLog("Not started: the DLC import is running (DLC page).");
+        return;
+    }
+    if (PcSaveBusy()) {
+        AddLog("Not started: a save is being imported (Saves page).");
+        return;
+    }
     if (g.busy || g.readonly || g.running) return;
     JoinWorker();
     if (g.worker.joinable()) return;
@@ -1092,6 +1106,15 @@ bool PickFile(std::string& out, const wchar_t* title, const wchar_t* name, const
 // ---------------------------------------------------------------------------------------------
 // Widgets
 
+bool BeginDialog(const char* id) {
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(26), S(20)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, std::max(1.0f, S(1.5f)));
+    const bool open = ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar);
+    ImGui::PopStyleVar(2);
+    return open;
+}
+
 struct FontScope {
     FontScope(ImFont* font, float size) { ImGui::PushFont(font, size); }
     ~FontScope() { ImGui::PopFont(); }
@@ -1112,34 +1135,38 @@ void Wrapped(ImU32 color, const std::string& text) {
 }
 
 void PageTitle(const char* title, const char* subtitle) {
-    {
-        FontScope f(g.font_bold, 32.0f);
-        TextColored(kGold, title);
-    }
+    SmallCapsLine(title, 40.0f);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    FadeLine(ImGui::GetWindowDrawList(), p.x, p.x + ImGui::GetContentRegionAvail().x, p.y - S(4), Look::Line);
+    ImGui::Dummy(ImVec2(0, S(1)));
     if (subtitle && *subtitle) Wrapped(kMuted, subtitle);
-    ImGui::Dummy(ImVec2(0, S(6)));
+    ImGui::Dummy(ImVec2(0, S(4)));
 }
 
 void EndCard();
 
 bool BeginCard(const char* id, const char* title = nullptr) {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, kCard);
-    ImGui::PushStyleColor(ImGuiCol_Border, kCardLine);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(6));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(18), S(14)));
+    const bool flat = Look::rows.flat_cards;  // rows of settings stand on the black field
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, flat ? C(0, 0, 0, 0) : C(20, 17, 15, 226));
+    ImGui::PushStyleColor(ImGuiCol_Border, C(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, flat ? ImVec2(0, 0) : ImVec2(S(18), S(14)));
     const bool open = ImGui::BeginChild(id, ImVec2(0, 0),
-                                        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                                        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
                                         ImGuiWindowFlags_NoScrollbar);
     if (!open) {  // clipped: EndChild is still due
         EndCard();
         return false;
     }
+    if (!flat) {
+        const ImVec2 a = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+        ImGui::GetWindowDrawList()->AddRectFilled(a, ImVec2(a.x + S(2), a.y + size.y), Look::Line);
+    }
     if (title) {
-        FontScope f(g.font_bold, 22.0f);
-        TextColored(kText, title);
+        SmallCapsLine(title, 24.0f, Letters::Hot);
         const ImVec2 p = ImGui::GetCursorScreenPos();
-        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y), ImVec2(p.x + S(36), p.y + S(2)), kCrimson);
-        ImGui::Dummy(ImVec2(0, S(8)));
+        FadeLine(ImGui::GetWindowDrawList(), p.x, p.x + ImGui::GetContentRegionAvail().x, p.y - S(4), Fade(Look::Line, 0.8f));
+        ImGui::Dummy(ImVec2(0, S(flat ? 0.0f : 2.0f)));
     }
     return open;
 }
@@ -1148,87 +1175,304 @@ void EndCard() {
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
-    ImGui::Dummy(ImVec2(0, S(8)));
+    ImGui::Dummy(ImVec2(0, S(1)));
 }
 
 // A setting: label and help on the left, the control on the right.
 bool BeginRows(const char* id) {
     if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) return false;
-    ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch, 1.65f);
+    ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch, Look::rows.help_box ? 1.1f : 2.0f);
     ImGui::TableSetupColumn("control", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    Look::rows.top = -1.0f;
     return true;
 }
-void EndRows() { ImGui::EndTable(); }
+
+// The cell behind the row that ends at `bottom`.
+void PaintRow(float bottom) {
+    auto& r = Look::rows;
+    if (r.top < 0.0f) return;
+    ImGuiTable* table = ImGui::GetCurrentTable();
+    const ImVec2 a(table->OuterRect.Min.x, r.top + S(1.5f)), b(table->OuterRect.Max.x, bottom - S(1.5f));
+    ImGui::TablePushBackgroundChannel();
+    const bool over = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseHoveringRect(a, b);
+    MenuCell(ImGui::GetWindowDrawList(), a, b, r.hot, r.plain && over, r.enabled ? 1.0f : r.hot ? 0.68f : 0.6f);
+    ImGui::TablePopBackgroundChannel();
+    if (r.plain) return;
+    if (over) r.hovered_next = r.id;
+    if (r.hot && r.help_box) {
+        r.box_label = r.label;
+        r.box_help = r.help;
+    }
+}
+
+void EndRows() {
+    ImGuiTable* table = ImGui::GetCurrentTable();
+    if (Look::rows.top >= 0.0f && table->IsInsideRow) {
+        const int column = table->CurrentColumn;
+        ImGui::TableEndRow(table);
+        table->CurrentColumn = column;  // for the background channel
+        PaintRow(table->RowPosY2);
+        table->CurrentColumn = -1;
+    }
+    Look::rows.top = -1.0f;
+    Look::rows.in_row = Look::rows.hot = Look::rows.plain = false;
+    ImGui::EndTable();
+}
+
+// The next row of any other table, on a steel cell. The table ends with EndRows.
+void CellRow() {
+    auto& r = Look::rows;
+    ImGui::TableNextRow(ImGuiTableRowFlags_None, S(38));
+    ImGui::TableSetColumnIndex(0);
+    const float top = ImGui::GetCurrentTable()->RowPosY1;
+    r.plain = true;
+    PaintRow(top);
+    r.top = top;
+    r.hot = false;
+    r.enabled = true;
+}
+
+// Column names above steel cells.
+void CellHeaders() {
+    ImGui::PushStyleColor(ImGuiCol_Text, Look::SilverDim);
+    ImGui::TableHeadersRow();
+    ImGui::PopStyleColor();
+    Look::rows.top = -1.0f;
+}
 
 void RowLabel(const char* label, const char* help, bool enabled = true) {
-    ImGui::TableNextRow();
+    auto& r = Look::rows;
+    r.plain = false;
+    ImGui::TableNextRow(ImGuiTableRowFlags_None, S(r.help_box ? 41.0f : 44.0f));
     ImGui::TableSetColumnIndex(0);
-    ImGui::Dummy(ImVec2(0, S(2)));
+    const float top = ImGui::GetCurrentTable()->RowPosY1;
+    PaintRow(top);
+    r.top = top;
+    r.id = ImGui::GetID(label);
+    if (r.help_box && !r.hovered) r.hovered = r.id;  // the page's first row
+    r.hot = r.hovered == r.id;
+    r.enabled = enabled;
+    r.in_row = true;
+    r.label = label;
+    r.help = help ? help : "";
+    ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + S(8), ImGui::GetCursorPosY() + S(5)));
     {
-        FontScope f(g.font_medium, 20.0f);
-        TextColored(enabled ? kText : kMuted, label);
+        FontScope f(g.font_medium, 21.0f);
+        const ImU32 ink = r.hot ? Look::HotInk : Look::Silver;
+        TextColored(enabled ? ink : Fade(ink, 0.55f), label);
     }
-    if (help && *help) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    if (help && *help && !r.help_box) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + S(8));
+        ImGui::PushStyleColor(ImGuiCol_Text, r.hot ? Look::HotInk : kMuted);
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetColumnWidth() - S(16));
-        FontScope f(g.font_text, 14.5f);
         ImGui::TextUnformatted(help);
         ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
+        ImGui::Dummy(ImVec2(0, S(2)));
     }
-    ImGui::Dummy(ImVec2(0, S(4)));
     ImGui::TableSetColumnIndex(1);
-    ImGui::Dummy(ImVec2(0, S(4)));
-    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(1));
+    ImGui::SetNextItemWidth(-S(8));
+}
+
+// A page of rows with the game's help box at its foot: the list scrolls above it.
+void BeginHelpList() {
+    Look::rows.help_box = Look::rows.flat_cards = true;
+    ImGui::BeginChild("rows", ImVec2(0, ImGui::GetContentRegionAvail().y - S(118)));
+}
+
+void EndHelpList() {
+    ImGui::EndChild();
+    auto& r = Look::rows;
+    r.help_box = r.flat_cards = false;
+    const ImVec2 a(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + S(2));
+    const ImVec2 size(ImGui::GetContentRegionAvail().x, ImGui::GetContentRegionAvail().y - S(2));
+    FieldBox(ImGui::GetWindowDrawList(), a, ImVec2(a.x + size.x, a.y + size.y));
+    ImGui::SetCursorScreenPos(ImVec2(a.x + S(14), a.y + S(9)));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + size.x - S(28));
+    TextColored(kGold, r.box_label);
+    ImGui::SetCursorScreenPos(ImVec2(a.x + S(14), ImGui::GetCursorScreenPos().y - S(5)));
+    TextColored(Look::Silver, r.box_help);
+    ImGui::PopTextWrapPos();
 }
 
 bool Toggle(const char* id, bool* value, bool enabled = true) {
-    const float h = S(24), w = S(46);
+    auto& r = Look::rows;
+    const bool row = r.in_row, hot = row && r.hot;
+    r.in_row = false;
+    const float size = S(24);
+    if (row) ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - size - S(8), ImGui::GetCursorPosY() + S(2)));
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::BeginDisabled(!enabled);
-    const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(size, size));
     ImGui::EndDisabled();
-    const bool hovered = ImGui::IsItemHovered();
+    Spot(id);
     if (clicked && enabled) *value = !*value;
     ImDrawList* d = ImGui::GetWindowDrawList();
-    const ImU32 track = !enabled ? C(60, 52, 46) : *value ? (hovered ? kCrimsonHi : kCrimson) : (hovered ? C(78, 66, 58) : C(62, 52, 46));
-    d->AddRectFilled(p, ImVec2(p.x + w, p.y + h), track, h * 0.5f);
-    const float r = h * 0.5f - S(3);
-    const float x = *value ? p.x + w - h * 0.5f : p.x + h * 0.5f;
-    d->AddCircleFilled(ImVec2(x, p.y + h * 0.5f), r, enabled ? (*value ? kGold : C(200, 190, 175)) : C(120, 110, 100), 20);
+    const float alpha = enabled ? 1.0f : 0.5f;
+    CheckBox(d, p, size, *value, hot, alpha);
+    if (!hot && enabled && ImGui::IsItemHovered()) d->AddRect(p, ImVec2(p.x + size, p.y + size), Look::Line, S(3), 0, S(1.4f));
+    if (row) {
+        FontScope f(g.font_bold, 20.0f);
+        const char* word = *value ? "On" : "Off";
+        const ImVec2 ts = ImGui::CalcTextSize(word);
+        d->AddText(ImVec2(p.x - S(11) - ts.x, p.y + (size - ts.y) * 0.5f),
+                   Fade(hot ? Look::HotValue : *value ? Look::Amber : Look::SilverDim, alpha), word);
+    } else {  // the text after it stands at its middle
+        ImGui::GetCurrentWindow()->DC.PrevLineTextBaseOffset = std::max(0.0f, (size - ImGui::GetFontSize()) * 0.5f);
+    }
     return clicked && enabled;
 }
 
+// A check box with its text behind it (dialogs); the text can be clicked too.
+void TickLine(const char* text, bool* value) {
+    ImGui::PushID(text);
+    Toggle("##tick", value);
+    ImGui::SameLine(0.0f, S(10));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    if (ImGui::IsItemClicked()) *value = !*value;
+    ImGui::PopID();
+}
+
+// The game's choice: the value between two arrows. The arrows step, the value opens the list.
 bool Combo(const char* id, int* index, const std::vector<std::string>& items, bool enabled = true) {
-    ImGui::BeginDisabled(!enabled);
+    auto& r = Look::rows;
+    const bool hot = r.in_row && r.hot;
+    r.in_row = false;
+    const int count = int(items.size());
+    const float width = ImGui::CalcItemWidth(), h = S(28), arrow = S(24);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    const float alpha = enabled ? 1.0f : 0.5f;
+    const ImU32 ink = Fade(hot ? Look::HotValue : Look::Amber, alpha), faint = Fade(hot ? IM_COL32(158, 38, 10, 90) : IM_COL32(112, 104, 94, 150), alpha);
     bool changed = false;
-    const char* preview = *index >= 0 && *index < int(items.size()) ? items[size_t(*index)].c_str() : "";
-    if (ImGui::BeginCombo(id, preview)) {
-        for (int k = 0; k < int(items.size()); ++k) {
-            if (ImGui::Selectable(items[size_t(k)].c_str(), k == *index)) {
+    ImGui::PushID(id);
+    ImGui::BeginDisabled(!enabled);
+    FontScope f(g.font_bold, 20.0f);
+    const std::string text = Fitted(*index >= 0 && *index < count ? items[size_t(*index)] : "", width - 2 * arrow);
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
+    const float right = p.x + width, left = right - 2 * arrow - ts.x;
+    const auto step = [&](const char* name, float x, int dir) {
+        ImGui::SetCursorScreenPos(ImVec2(x, p.y));
+        const bool can = *index + dir >= 0 && *index + dir < count;
+        const bool clicked = ImGui::InvisibleButton(name, ImVec2(arrow, h));
+        Spot(std::string(id) + name);
+        const ImVec2 c(x + arrow * 0.5f, p.y + h * 0.5f);
+        const float a = S(ImGui::IsItemHovered() && can ? 6.6f : 5.4f);
+        const float back = c.x - a * 0.8f * float(dir);  // clockwise either way, for clean edges
+        d->AddTriangleFilled(ImVec2(c.x + a * float(dir), c.y), ImVec2(back, c.y + a * float(dir)), ImVec2(back, c.y - a * float(dir)), can ? ink : faint);
+        if (clicked && can) {
+            *index += dir;
+            changed = true;
+        }
+    };
+    step("<", left, -1);
+    step(">", right - arrow, 1);
+    ImGui::SetCursorScreenPos(ImVec2(left + arrow, p.y));
+    if (ImGui::InvisibleButton("value", ImVec2(std::max(ts.x, 1.0f), h))) ImGui::OpenPopup("list");
+    Spot(std::string(id) + "=");
+    if (ImGui::IsItemHovered() && enabled) d->AddLine(ImVec2(left + arrow, p.y + h - S(3)), ImVec2(right - arrow, p.y + h - S(3)), ink, S(1));
+    d->AddText(ImVec2(left + arrow, p.y + (h - ts.y) * 0.5f), ink, text.c_str());
+    // Below the value, or above it where there is no room.
+    const float list_h = float(count) * (ImGui::GetTextLineHeight() + ImGui::GetStyle().ItemSpacing.y) + S(12);
+    const bool above = p.y + h + list_h > ImGui::GetIO().DisplaySize.y && p.y - list_h > 0;
+    ImGui::SetNextWindowPos(ImVec2(right + S(12), above ? p.y - S(2) : p.y + h + S(2)), ImGuiCond_Appearing, ImVec2(1, above ? 1 : 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(12), S(8)));
+    const bool list = ImGui::BeginPopup("list");
+    ImGui::PopStyleVar();
+    if (list) {
+        for (int k = 0; k < count; ++k) {
+            const bool chosen = k == *index;
+            if (chosen) ImGui::PushStyleColor(ImGuiCol_Text, Look::HotInk);
+            const bool picked = ImGui::Selectable(items[size_t(k)].c_str(), chosen);
+            Spot(std::string(id) + "#" + std::to_string(k));
+            if (chosen) {
+                ImGui::PopStyleColor();
+                ImGui::SetItemDefaultFocus();
+            }
+            if (picked) {
                 *index = k;
                 changed = true;
             }
-            if (k == *index) ImGui::SetItemDefaultFocus();
         }
-        ImGui::EndCombo();
+        ImGui::EndPopup();
     }
     ImGui::EndDisabled();
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(p);
+    ImGui::Dummy(ImVec2(width, h));
     return changed;
 }
 
+// The game's bar: sunken, filled up to the knob, the number at its right. Left and right step it.
+bool SliderRow(const char* id, int* value, int low, int high, const char* format) {
+    auto& r = Look::rows;
+    const bool hot = r.in_row && r.hot;
+    const float alpha = r.in_row && !r.enabled ? 0.5f : 1.0f;
+    r.in_row = false;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x - S(8), h = S(28), number = S(96), knob = S(8);
+    const float x0 = p.x + std::max(width * 0.12f, knob), x1 = p.x + width - number;
+    ImGui::SetCursorScreenPos(ImVec2(x0 - knob, p.y));
+    ImGui::InvisibleButton(id, ImVec2(x1 - x0 + 2 * knob, h));
+    Spot(id);
+    const int before = *value;
+    if (ImGui::IsItemActive() && ImGui::IsMouseDown(0))
+        *value = low + int(std::round(std::clamp((ImGui::GetIO().MousePos.x - x0) / (x1 - x0), 0.0f, 1.0f) * float(high - low)));
+    if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) *value = std::max(low, *value - 1);
+    if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey_RightArrow)) *value = std::min(high, *value + 1);
+    const float cy = p.y + h * 0.5f, x = x0 + (x1 - x0) * float(*value - low) / float(high - low), t = S(4.5f), s = g.scale;
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(ImVec2(x0 - s, cy - t - s), ImVec2(x1 + s, cy + t + s), Fade(hot ? C(74, 22, 6) : C(12, 10, 9), alpha));
+    const ImU32 from = Fade(hot ? C(122, 34, 8) : Look::HotLow, alpha), to = Fade(hot ? C(206, 58, 14) : Look::Amber, alpha);
+    d->AddRectFilledMultiColor(ImVec2(x0, cy - t), ImVec2(x, cy + t), from, to, to, from);
+    d->AddLine(ImVec2(x0, cy + t), ImVec2(x1, cy + t), Fade(Look::Line, 0.7f * alpha), std::max(1.0f, s));
+    const ImVec2 diamond[4] = {ImVec2(x, cy - knob * 1.2f), ImVec2(x + knob, cy), ImVec2(x, cy + knob * 1.2f), ImVec2(x - knob, cy)};
+    d->AddConvexPolyFilled(diamond, 4, Fade(hot ? C(255, 244, 224) : Look::Silver, alpha));
+    d->AddPolyline(diamond, 4, Fade(C(40, 20, 10), alpha), ImDrawFlags_Closed, std::max(1.0f, 1.3f * s));
+    char text[64];
+    std::snprintf(text, sizeof(text), format, *value);
+    FontScope f(g.font_bold, 20.0f);
+    const ImVec2 ts = ImGui::CalcTextSize(text);
+    d->AddText(ImVec2(p.x + width - ts.x, cy - ts.y * 0.5f), Fade(hot ? Look::HotValue : Look::Amber, alpha), text);
+    ImGui::SetCursorScreenPos(p);
+    ImGui::Dummy(ImVec2(width, h));
+    return *value != before;
+}
+
+// A steel cell to press, orange while chosen.
+bool CellButton(const char* label, bool chosen) {
+    const float size = S(18), w = SmallCaps(nullptr, size, ImVec2(), label) + S(30), h = S(30);
+    const ImVec2 p = ImGui::GetCursorScreenPos(), b(p.x + w, p.y + h);
+    const bool clicked = ImGui::InvisibleButton(label, ImVec2(w, h));
+    Spot(label);
+    MenuCell(ImGui::GetWindowDrawList(), p, b, chosen, ImGui::IsItemHovered());
+    SmallCapsIn(ImGui::GetWindowDrawList(), size, p, b, label, chosen ? Letters::Ink : Letters::Silver);
+    return clicked;
+}
+
+// The orange cell with the game's lettering.
 bool PrimaryButton(const char* label, ImVec2 size, bool enabled = true, float font = 20.0f) {
-    ImGui::PushStyleColor(ImGuiCol_Button, kCrimson);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kCrimsonHi);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, kCrimsonDark);
+    const std::string text(label, size_t(ImGui::FindRenderedTextEnd(label) - label));
+    if (size.x <= 0) size.x = SmallCaps(nullptr, S(font), ImVec2(), text.c_str()) + S(36);
+    if (size.y <= 0) size.y = S(font * 1.75f);
+    const ImVec2 p = ImGui::GetCursorScreenPos(), b(p.x + size.x, p.y + size.y);
     ImGui::BeginDisabled(!enabled);
-    bool clicked;
-    {
-        FontScope f(g.font_bold, font);
-        clicked = ImGui::Button(label, size);
-    }
+    const bool clicked = ImGui::InvisibleButton(label, size);
     ImGui::EndDisabled();
-    ImGui::PopStyleColor(3);
+    Spot(label);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    const bool hovered = enabled && ImGui::IsItemHovered();
+    if (enabled)
+        for (int k = 1; k <= 6; ++k) {  // its light on the field
+            const float r = S(float(k) * (hovered ? 2.4f : 1.6f));
+            d->AddRect(ImVec2(p.x - r, p.y - r), ImVec2(b.x + r, b.y + r), C(255, 120, 40, 46 - k * 7), r, 0, S(hovered ? 2.6f : 1.8f));
+        }
+    MenuCell(d, p, b, enabled, false);
+    if (hovered) d->AddRectFilled(p, b, C(255, 244, 220, ImGui::IsItemActive() ? 20 : 62));
+    SmallCapsIn(d, S(font), p, b, text.c_str(), enabled ? Letters::Ink : Letters::Silver, enabled ? 1.0f : 0.55f);
     return clicked && enabled;
 }
 
@@ -1236,19 +1480,24 @@ bool Button(const char* label, bool enabled = true) {
     ImGui::BeginDisabled(!enabled);
     const bool clicked = ImGui::Button(label);
     ImGui::EndDisabled();
+    Spot(label);
+    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    const float line = std::max(1.0f, std::round(S(1.3f)));
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    d->AddRectFilled(a, ImVec2(b.x, a.y + line), Fade(Look::CellTop, enabled ? 1.0f : 0.5f));
+    d->AddRectFilled(ImVec2(a.x, b.y - line), b, Look::CellLow);
     return clicked && enabled;
 }
 
 void Badge(const std::string& text, ImU32 color) {
-    FontScope f(g.font_medium, 15.0f);
+    FontScope f(g.font_medium, 16.0f);
     const ImVec2 size = ImGui::CalcTextSize(text.c_str());
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    const ImVec2 pad(S(7), S(2));
+    const ImVec2 pad(S(8), S(3)), b(p.x + size.x + pad.x * 2, p.y + size.y + pad.y * 2);
     ImDrawList* d = ImGui::GetWindowDrawList();
-    d->AddRectFilled(p, ImVec2(p.x + size.x + pad.x * 2, p.y + size.y + pad.y * 2), (color & 0x00FFFFFF) | 0x33000000, S(4));
-    d->AddRect(p, ImVec2(p.x + size.x + pad.x * 2, p.y + size.y + pad.y * 2), (color & 0x00FFFFFF) | 0xAA000000, S(4));
+    MenuCell(d, p, b, false, false);
     d->AddText(ImVec2(p.x + pad.x, p.y + pad.y), color, text.c_str());
-    ImGui::Dummy(ImVec2(size.x + pad.x * 2, size.y + pad.y * 2));
+    ImGui::Dummy(ImVec2(b.x - p.x, b.y - p.y));
 }
 
 // A check mark, a cross or an exclamation in a circle, then the text.
@@ -1270,26 +1519,27 @@ void StatusLine(bool ok, const std::string& label, const std::string& detail, bo
         d->AddLine(ImVec2(c.x - r * 0.4f, c.y - r * 0.4f), ImVec2(c.x + r * 0.4f, c.y + r * 0.4f), color, S(2));
         d->AddLine(ImVec2(c.x + r * 0.4f, c.y - r * 0.4f), ImVec2(c.x - r * 0.4f, c.y + r * 0.4f), color, S(2));
     }
-    ImGui::Dummy(ImVec2(r * 2 + S(8), line));
-    ImGui::SameLine();
+    ImGui::Dummy(ImVec2(r * 2, line));
+    ImGui::SameLine(0, S(9));
     TextColored(kText, label);
     if (!detail.empty()) {
-        ImGui::SameLine();
-        TextColored(kMuted, detail);
+        ImGui::SameLine(0, S(12));
+        const std::string shown = Fitted(detail, ImGui::GetContentRegionAvail().x - S(4));
+        TextColored(kMuted, shown);
+        if (shown != detail && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", detail.c_str());
     }
 }
 
 void InfoNote(const std::string& text, ImU32 color = kWarn) {
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, (color & 0x00FFFFFF) | 0x22000000);
-    ImGui::PushStyleColor(ImGuiCol_Border, (color & 0x00FFFFFF) | 0x88000000);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, S(5));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(12), S(8)));
-    ImGui::BeginChild(ImGui::GetID(text.c_str()), ImVec2(0, 0),
-                      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, C(20, 17, 15, 226));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(14), S(9)));
+    ImGui::BeginChild(ImGui::GetID(text.c_str()), ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+    const ImVec2 a = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+    ImGui::GetWindowDrawList()->AddRectFilled(a, ImVec2(a.x + S(2), a.y + size.y), color);
     Wrapped(kText, text);
     ImGui::EndChild();
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
     ImGui::Dummy(ImVec2(0, S(4)));
 }
 
@@ -1339,12 +1589,13 @@ int CountFiles(const fs::path& dir) {
 }
 
 void SettingsPage() {
-    PageTitle("Settings", "The game's own settings (dw8port.ini): the same file the in-game menu (Insert) "
+    PageTitle("Settings", "The game's own settings (dw8port.ini): the same file the in-game menu (F10) "
                           "edits. Changes are saved at once and used at the next start.");
     ReloadGameIni();
     if (g.running)
-        InfoNote("The game is running: these changes apply when it starts next. Its own menu (Insert) "
+        InfoNote("The game is running: these changes apply when it starts next. Its own menu (F10) "
                  "changes the same settings live and saves over this file when you leave it.");
+    BeginHelpList();
     static int hd_count = -1, dw3r_count = -1;
     static double counted = -100.0;
     if (ImGui::GetTime() - counted > 10.0) {
@@ -1359,8 +1610,9 @@ void SettingsPage() {
         if (BeginRows("display_rows")) {
             ToggleRow("fullscreen", "Fullscreen", "Borderless fullscreen on the display the window is on.", false);
             ChoiceRow("output_res", "Resolution",
-                      "The resolution the game renders at, natively (not an upscale): the engine is patched "
-                      "at start to this size. Higher looks sharper and costs GPU time. 21:9, 32:9 and 16:10 "
+                      "The size of the finished picture, HUD and text included. The 3D scene is drawn at this "
+                      "size too, unless Upscaling (Image quality) draws it smaller. Higher looks sharper and "
+                      "costs GPU time. 21:9, 32:9 and 16:10 "
                       "sizes widen the 3D view (no stretching) and lay the HUD out as chosen below.",
                       {{"1920x1080", "1920 x 1080 (1080p, original)"}, {"2560x1440", "2560 x 1440 (1440p)"},
                        {"3840x2160", "3840 x 2160 (4K)"}, {"2560x1080", "2560 x 1080 (21:9)"},
@@ -1383,13 +1635,16 @@ void SettingsPage() {
             ChoiceRow("frame_rate", "Frame rate",
                       "The game's own frame rate: it runs at exactly this rate with its speed, timers and "
                       "animations scaled to match. Pick your monitor's refresh rate; a rate the PC cannot "
-                      "hold slows the game down.",
-                      {{"60", "60 FPS (original)"}, {"90", "90 FPS"}, {"120", "120 FPS"}, {"144", "144 FPS"},
+                      "hold slows the game down. 30 FPS is for PCs that cannot hold 60: the game keeps its "
+                      "full speed at 30.",
+                      {{"30", "30 FPS (low-end PCs)"}, {"60", "60 FPS (original)"}, {"90", "90 FPS"}, {"120", "120 FPS"}, {"144", "144 FPS"},
                        {"165", "165 FPS"}, {"240", "240 FPS"}},
                       "60");
             ToggleRow("vrr", "G-Sync / VRR",
-                      "For G-Sync, FreeSync or other variable refresh: the game runs 3 FPS below the frame "
-                      "rate above (117 at 120), so it stays in the variable-refresh range.",
+                      "Turn this on if your display uses G-Sync, FreeSync or other variable refresh, also with "
+                      "frame generation. The game runs 3 FPS below the frame rate above (57 at 60, 117 at "
+                      "120), so it stays in the variable-refresh range. Turn off other FPS limits "
+                      "(RivaTuner, graphics driver): one just below the shown rate causes regular hitches.",
                       false);
             ToggleRow("vsync", "V-Sync",
                       "Shows each frame at a display refresh, so the picture never tears. Turn it on "
@@ -1401,6 +1656,57 @@ void SettingsPage() {
                       "is ready and the game advances by the real time, for G-Sync / FreeSync displays. "
                       "Needs a frame rate above 60.",
                       {{"0", "Locked"}, {"1", "Variable (VRR)"}}, "0", rate > 60);
+            {
+                // Frame generation (gpu/shim/ucport_frame_gen.h): the display has to refresh at
+                // least twice per game frame. Greyed out (unless it is on) when it cannot.
+                DEVMODEW mode{};
+                mode.dmSize = sizeof(mode);
+                const int display = EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) &&
+                                            mode.dmDisplayFrequency > 1
+                                        ? int(mode.dmDisplayFrequency)
+                                        : 0;
+                const int game = rate - (g.game_ini.GetInt("vrr", 0) != 0 && rate > 30 ? 3 : 0);
+                const bool fits = display == 0 || game * 2 <= display + display / 20 + 1;
+                const std::string current = g.game_ini.Get("frame_gen", "off");
+                const bool on = current != "off" && current != "0";
+                std::vector<Choice> providers = {{"off", "Off"}, {"fsr3", "FSR 3.1 (any graphics card)"}};
+                if (current == "dlss" || g.dlss_fg_installed) providers.push_back({"dlss", "DLSS (GeForce RTX 40 or newer)"});
+                if (current == "0") providers[0].value = "0";
+                if (current == "1") providers[1].value = "1";
+                ChoiceRow("frame_gen", "Frame generation",
+                          "Shows one generated picture between every two of the game's: 30 FPS looks like "
+                          "60, 60 like 120. The game itself keeps running at the frame rate above, so set "
+                          "that to half your display's refresh rate (30 on a 60 Hz display, 60 on 120 Hz). "
+                          "For PCs that cannot hold 60 FPS: choose 30 FPS and turn this on. Adds about half "
+                          "a frame of input delay. Greyed out while the frame rate is too high for the "
+                          "display. Turn on G-Sync / VRR with it if your display has it, otherwise V-Sync. DLSS looks better than FSR 3.1; install it on the Game folder page (RTX 40 "
+                          "or newer).",
+                          providers, "off", fits || on);
+            }
+            ToggleRow("hdr", "HDR (experimental)",
+                      "Experimental: it can look washed out on some displays. HDR10 output for HDR displays. Turn on HDR in Windows first (Settings > System > "
+                      "Display > Use HDR); without it the game stays in SDR. The picture keeps the game's "
+                      "own look and only the highlights the original clipped (fire, sun, sky) go brighter.",
+                      false);
+            const bool hdr = g.game_ini.GetInt("hdr", 0) != 0;
+            ChoiceRow("hdr_peak", "HDR peak brightness",
+                      "The brightest level sent to the display. Auto uses what Windows reports for the "
+                      "display (set by the Windows HDR Calibration app).",
+                      {{"0", "Auto"}, {"400", "400 nits"}, {"600", "600 nits"}, {"800", "800 nits"},
+                       {"1000", "1000 nits"}, {"1500", "1500 nits"}, {"2000", "2000 nits"},
+                       {"4000", "4000 nits"}},
+                      "0", hdr);
+            ChoiceRow("hdr_paper_white", "HDR paper white",
+                      "Brightness of white in the HUD and menus, and of the picture below the highlights. "
+                      "200 nits suits a normally lit room; lower it for a dark room.",
+                      {{"100", "100 nits"}, {"150", "150 nits"}, {"200", "200 nits"}, {"250", "250 nits"},
+                       {"300", "300 nits"}, {"400", "400 nits"}},
+                      "200", hdr);
+            ChoiceRow("hdr_highlights", "HDR highlights",
+                      "How much of the bright end of the picture is extended. 0 %: only what the original "
+                      "clipped to white. 100 %: everything above mid-bright surfaces gets brighter.",
+                      {{"0", "0 %"}, {"25", "25 %"}, {"50", "50 %"}, {"75", "75 %"}, {"100", "100 %"}},
+                      "50", hdr);
             ToggleRow("show_fps", "Show FPS", "Frame rate counter in the top-right corner.", false);
             EndRows();
         }
@@ -1410,17 +1716,49 @@ void SettingsPage() {
         if (BeginRows("quality_rows")) {
             ChoiceRow("anti_aliasing", "Anti-aliasing",
                       "Smooths jagged edges on the 3D scene; the HUD and text stay sharp. FXAA: cheap, any "
-                      "graphics card, slightly soft. TAA, FSR 3.1 and DLAA (NVIDIA RTX) also smooth shimmering "
-                      "edges over several frames at native resolution.",
-                      {{"off", "Off"}, {"fxaa", "FXAA"}, {"taa", "TAA"}, {"fsr3", "FSR 3.1 (native)"},
-                       {"dlaa", g.dlss ? "DLAA (NVIDIA RTX)" : "DLAA (DLSS files missing: FSR 3.1)"}},
+                      "graphics card, slightly soft. TAA, FSR 3.1 (any card) and DLSS (NVIDIA RTX) also smooth "
+                      "shimmering edges over several frames. FSR 3.1 and DLSS can also upscale, see the next "
+                      "row; at full size DLSS is DLAA.",
+                      {{"off", "Off"}, {"fxaa", "FXAA"}, {"taa", "TAA"}, {"fsr3", "FSR 3.1"},
+                       {"dlaa", g.dlss ? "DLSS / DLAA (NVIDIA RTX)" : "DLSS (files missing: FSR 3.1)"}},
                       "off");
             const bool dlaa = g.game_ini.Get("anti_aliasing", "off") == "dlaa";
+            const bool upscales = dlaa || g.game_ini.Get("anti_aliasing", "off") == "fsr3";
+            ChoiceRow("preset", "Upscaling",
+                      "Draws the 3D scene at a percentage of your resolution (width and height) and rebuilds the full "
+                      "picture from several frames: more FPS when the graphics card is the limit. The HUD and text stay at full size. Ultra Quality looks "
+                      "closest to full size; Ultra Performance is for 4K only. Off looks best. Needs "
+                      "Anti-aliasing = FSR 3.1 or DLSS. Not in 2-player split screen.",
+                      {{"0", "Off (full size)"}, {"1", "Ultra Quality (77%)"}, {"2", "Quality (67%)"},
+                       {"3", "Balanced (59%)"}, {"4", "Performance (50%)"},
+                       {"5", "Ultra Performance (33%)"}},
+                      "0", upscales);
             ChoiceRow("dlss_model", "DLSS model",
-                      "The DLAA network. K (the default) is NVIDIA's transformer model: the sharpest and most "
-                      "stable, and the heaviest. F is the older, lighter CNN model. Used with DLAA.",
+                      "The DLSS network. K (the default) is NVIDIA's transformer model: the sharpest and most "
+                      "stable, and the heaviest. F is the older, lighter CNN model. Used with DLSS. A DLSS override in the "
+                      "NVIDIA app (global or for this game) can replace this choice: turn it off for this game to use "
+                      "the model picked here.",
                       {{"default", "Default (K)"}, {"j", "J"}, {"k", "K"}, {"l", "L"}, {"m", "M"}, {"f", "F (lighter)"}},
                       "default", dlaa);
+            {
+                // As in the in-game menu: one row for the method in use, each keeps its own value.
+                const bool own = dlaa && g.dlss;
+                const char* key = own ? "dlss_sharpness" : "sharpness";
+                RowLabel("Sharpness", "Sharpens the 3D scene after DLSS or FSR 3.1; the HUD is left alone. DLSS and FSR each remember "
+                                      "their own value. Too much makes edges glow and shimmer. Default: DLSS 0%, FSR 30%.", upscales);
+                float value = std::strtof(g.game_ini.Get(key, own ? "0" : "0.30").c_str(), nullptr);
+                if (!own && g.game_ini.GetInt("sharpen", 1) == 0) value = 0.0f;
+                int percent = std::clamp(int(value * 20.0f + 0.5f), 0, 20);
+                const std::string text = percent ? std::to_string(percent * 5) + "%%" : std::string("Off");  // a format string
+                ImGui::BeginDisabled(!upscales);
+                if (SliderRow("##sharp", &percent, 0, 20, text.c_str())) {
+                    char out[16];
+                    std::snprintf(out, sizeof(out), "%.2f", double(percent) * 0.05);
+                    if (!own) SetGame("sharpen", percent ? "1" : "0");
+                    SetGame(key, out);
+                }
+                ImGui::EndDisabled();
+            }
             {
                 // TAA agent: taa_mode (live) and hair_aa (needs a temporal AA mode at start).
                 const std::string aa = g.game_ini.Get("anti_aliasing", "off");
@@ -1462,7 +1800,7 @@ void SettingsPage() {
             {
                 int dof = std::clamp(g.game_ini.GetInt("dof_strength", 100), 0, 100) / 10;
                 const std::string text = dof == 0 ? "Off" : std::to_string(dof * 10) + "%%";  // a format string
-                if (ImGui::SliderInt("##dof", &dof, 0, 10, text.c_str(), ImGuiSliderFlags_AlwaysClamp))
+                if (SliderRow("##dof", &dof, 0, 10, text.c_str()))
                     SetGame("dof_strength", std::to_string(dof * 10));
             }
             ChoiceRow("large_shaders", "Large effect shaders",
@@ -1483,7 +1821,7 @@ void SettingsPage() {
                 int fov = (std::clamp(g.game_ini.GetInt("fov", 100), 70, 150) - 70 + 2) / 5;
                 const int value = 70 + fov * 5;
                 const std::string text = value == 100 ? "100%% (game)" : std::to_string(value) + "%%";  // a format string
-                if (ImGui::SliderInt("##fov", &fov, 0, 16, text.c_str(), ImGuiSliderFlags_AlwaysClamp))
+                if (SliderRow("##fov", &fov, 0, 16, text.c_str()))
                     SetGame("fov", std::to_string(70 + fov * 5));
             }
             ChoiceRow("button_icons", "Button icons",
@@ -1492,6 +1830,8 @@ void SettingsPage() {
                       {{"auto", "Auto"}, {"playstation", "PlayStation 4"}, {"xbox", "Xbox"},
                        {"switch", "Nintendo Switch"}, {"playstation5", "PlayStation 5"}},
                       "auto");
+            ToggleRow("menu_banner", "Start-up banner",
+                      "The note at the top left when the game starts that tells which buttons open the in-game menu.", true);
             ToggleRow("menu_backdrop", "Menu artwork",
                       "Shows the game's artwork behind the in-game settings menu. Off shows the game itself.", false);
             ToggleRow("achievement_toasts", "Achievement notices",
@@ -1550,10 +1890,13 @@ void SettingsPage() {
         }
         EndCard();
     }
+    EndHelpList();
 }
 
 // ---------------------------------------------------------------------------------------------
 // Pages
+
+constexpr int kSettingsPage = 2, kModsPage = 5;  // enum Page below
 
 void PlayPage() {
     RefreshChecks();
@@ -1562,10 +1905,7 @@ void PlayPage() {
     const bool python_ok = g.python.ok;
     // The converted game is made by Launch() at the first PLAY (from the player's eboot.bin).
     const bool ready = g.game.ok && python_ok && fs::exists(g.paths.game_exe);
-    {
-        FontScope f(g.font_bold, 32.0f);
-        TextColored(kGold, "Play");
-    }
+    PageTitle("Play", nullptr);
     // Summary of what the next start uses.
     const std::string res = g.game_ini.Get("output_res", "1920x1080");
     const int rate = std::atoi(g.game_ini.Get("frame_rate", "60").c_str());
@@ -1581,39 +1921,63 @@ void PlayPage() {
             ++enabled_mods;
             if (!m.model_pool.empty()) pool = m.model_pool;
         }
-    ImGui::Dummy(ImVec2(0, S(2)));
-    Badge(res, kGold);
-    ImGui::SameLine();
-    Badge(std::to_string(rate) + " FPS" + (vrr ? " (VRR " + std::to_string(rate - 3) + ")" : ""), kGold);
-    ImGui::SameLine();
-    Badge(aa_names.count(aa) ? aa_names.at(aa) : aa, kGold);
-    ImGui::SameLine();
-    Badge(af ? std::to_string(af) + "x AF" : "Game AF", kGold);
-    ImGui::SameLine();
-    Badge("FOV " + std::to_string(g.game_ini.GetInt("fov", 100)) + "%", kGold);
-    ImGui::SameLine();
-    Badge(enabled_mods ? std::to_string(enabled_mods) + (enabled_mods == 1 ? " mod" : " mods") : "No mods",
-          enabled_mods ? kOk : kMuted);
-    ImGui::Dummy(ImVec2(0, S(8)));
+    static const char* const presets[] = {"Off (full size)", "Ultra Quality (77%)", "Quality (67%)", "Balanced (59%)", "Performance (50%)", "Ultra Performance (33%)"};
+    const bool upscales = aa == "dlaa" || aa == "fsr3";
+    const int preset = upscales ? std::clamp(g.game_ini.GetInt("preset", 0), 0, 5) : 0;
+    const std::string gen = g.game_ini.Get("frame_gen", "off");
+    const std::pair<const char*, std::string> now[] = {
+        {"Resolution", res},
+        {"Frame rate", std::to_string(rate) + (vrr && rate > 30 ? " (VRR " + std::to_string(rate - 3) + ")" : " FPS")},
+        {"Anti-aliasing", aa == "dlaa" && preset ? "DLSS" : aa_names.count(aa) ? aa_names.at(aa) : aa},
+        {"Upscaling", presets[preset]},
+        {"Frame generation", gen == "off" || gen == "0" ? "Off" : gen == "dlss" ? "DLSS" : "FSR 3.1"},
+        {"Texture filtering", af ? std::to_string(af) + "x" : "Game"},
+        {"Field of view", std::to_string(g.game_ini.GetInt("fov", 100)) + "%"},
+        {"Mods", enabled_mods ? std::to_string(enabled_mods) + " on" : "None"}};
 
-    const float left = std::min(ImGui::GetContentRegionAvail().x * 0.42f, S(430));
+    // The artwork gets the room the page does not need.
+    ImGui::Dummy(ImVec2(0, std::clamp(ImGui::GetContentRegionAvail().y - S(664), 0.0f, S(200))));
+    const float left = std::min(ImGui::GetContentRegionAvail().x * 0.49f, S(480));
     if (!ImGui::BeginTable("playcols", 2, ImGuiTableFlags_SizingFixedFit, ImVec2(0, ImGui::GetContentRegionAvail().y))) return;
     ImGui::TableSetupColumn("left", ImGuiTableColumnFlags_WidthFixed, left);
     ImGui::TableSetupColumn("right", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
     {
-        const char* label = g.running ? "RUNNING" : g.busy ? "STARTING..." : "PLAY";
-        if (PrimaryButton(label, ImVec2(left, S(78)), ready && !g.running && !g.busy, 40.0f)) StartGame();
-        const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-        ImGui::GetWindowDrawList()->AddRect(a, b, ready && !g.running ? kGold : kGoldDim, ImGui::GetStyle().FrameRounding, 0, S(1.5f));
-        ImGui::Dummy(ImVec2(0, S(6)));
+        const char* label = g.running ? "Running" : g.busy ? "Starting..." : "Play";
+        if (PrimaryButton(label, ImVec2(left, S(78)), ready && !g.running && !g.busy, 50.0f)) StartGame();
+        ImGui::Dummy(ImVec2(0, S(2)));
+        {   // What it starts with; a click opens the page that changes it.
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float gap = S(4), w = (left - gap) * 0.5f, h = S(33);
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            FontScope f(g.font_medium, 18.0f);
+            for (int k = 0; k < int(std::size(now)); ++k) {
+                const ImVec2 a(p.x + float(k % 2) * (w + gap), p.y + float(k / 2) * (h + gap)), b(a.x + w, a.y + h);
+                ImGui::SetCursorScreenPos(a);
+                ImGui::PushID(k);
+                const bool open = ImGui::InvisibleButton("now", ImVec2(w, h));
+                Spot("now" + std::to_string(k));
+                if (open) g.page = k == int(std::size(now)) - 1 ? kModsPage : kSettingsPage;
+                MenuCell(d, a, b, false, ImGui::IsItemHovered());
+                ImGui::PopID();
+                const float y = a.y + (h - ImGui::GetFontSize()) * 0.5f;
+                d->AddText(ImVec2(a.x + S(10), y), Look::SilverDim, now[k].first);
+                const std::string value = Fitted(now[k].second, w - S(28) - ImGui::CalcTextSize(now[k].first).x);
+                d->AddText(ImVec2(b.x - S(10) - ImGui::CalcTextSize(value.c_str()).x, y), Look::Amber, value.c_str());
+            }
+            ImGui::SetCursorScreenPos(p);
+            ImGui::Dummy(ImVec2(left, 4 * h + 3 * gap));
+        }
         if (g.running && g.game_ours) {
             if (Button("Stop the game")) g.confirm_stop = true;
         } else if (g.running) {
             Wrapped(kMuted, "DynastyWarriors8.exe is running (started elsewhere).");
         } else if (!ready) {
             Wrapped(kWarn, "Not ready: see the checks below and the Game folder page.");
+        } else if (gen != "off" && gen != "0" && !vrr && g.game_ini.GetInt("vsync", 0) == 0) {
+            Wrapped(kMuted, "Tip: for even frames with frame generation, turn on G-Sync / VRR (G-Sync or "
+                            "FreeSync display) or V-Sync on the Settings page.");
         }
         ImGui::Dummy(ImVec2(0, S(6)));
         if (BeginCard("checks", "Ready to play")) {
@@ -1629,6 +1993,8 @@ void PlayPage() {
                                                                (pool.empty() ? "" : ", model pool " + pool)
                                                          : "none enabled";
             StatusLine(true, "Mods", mods_text);
+            if (g.ls.weapon_affinity != "normal")
+                StatusLine(true, "Weapon affinity", g.ls.weapon_affinity == "neutral" ? "off" : g.ls.weapon_affinity);
             EndCard();
         }
         if (Toggle("##close_on_play", &g.ls.close_on_play)) SaveLauncher();
@@ -1646,19 +2012,22 @@ void PlayPage() {
     ImGui::TableSetColumnIndex(1);
     {
         ReadGameLog();
-        FontScope f(g.font_medium, 18.0f);
-        TextColored(kText, "Launcher and game log");
+        ImGui::Indent(S(10));  // clear of the Play button's light
+        const ImVec2 top = ImGui::GetCursorScreenPos();
+        const float room = ImGui::GetContentRegionAvail().x;
+        SmallCapsLine("Game log", 24.0f, Letters::Hot);
+        const float buttons = ImGui::CalcTextSize("Open run.logOpen data folder").x + ImGui::GetStyle().FramePadding.x * 4 + ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetCursorScreenPos(ImVec2(top.x + room - buttons, top.y));
+        if (Button("Open run.log")) OpenInShell(g.paths.RunLog());
         ImGui::SameLine();
-        if (ImGui::SmallButton("Open run.log")) OpenInShell(g.paths.RunLog());
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Open data folder")) OpenInShell(g.paths.data);
+        if (Button("Open data folder")) OpenInShell(g.paths.data);
     }
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, C(9, 7, 6));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, C(12, 10, 9, 222));
     ImGui::PushStyleColor(ImGuiCol_Border, kCardLine);
     ImGui::BeginChild("log", ImVec2(0, std::max(S(200), ImGui::GetContentRegionAvail().y)), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_HorizontalScrollbar);
     {
-        FontScope f(g.font_text, 13.5f);
+        FontScope f(g.font_text, 15.7f);
         std::lock_guard<std::mutex> lock(g.log_mutex);
         for (const auto& line : g.log) {
             const ImU32 color = line.rfind("ERROR", 0) == 0 ? kBad : line.rfind("Mods:", 0) == 0 ? kGold : kText;
@@ -1770,7 +2139,7 @@ void FolderPage() {
             RefreshChecks(true);
         }
         ImGui::SameLine();
-        if (Button("Browse...", !g.readonly)) {
+        if (Button("Browse...", true)) {
             std::string chosen;
             if (PickFolder(chosen, L"Choose the game folder (CUSA00365, with eboot.bin)")) {
                 g.ls.game_dir = chosen;
@@ -1797,7 +2166,7 @@ void FolderPage() {
                    g.converted ? PathText(g.paths.data / L"out") : "made from your eboot.bin at the first PLAY (a few seconds)", true);
         StatusLine(true, "Data folder", PathText(g.paths.data) + "  (settings, saves, shader cache, mods)");
         StatusLine(g.dlss, "NVIDIA DLSS",
-                   g.dlss ? std::string("installed (used as DLAA)")
+                   g.dlss ? std::string(g.dlss_fg_installed ? "installed (DLAA and frame generation)" : "installed (DLAA)")
                    : !g.dlss_bridge ? "ucport_dlss.dll missing (release zip, or build gpu/dlss_bridge): DLSS falls back to FSR 3.1"
                                     : "not installed (optional, NVIDIA RTX): DLSS falls back to FSR 3.1",
                    true);
@@ -1805,6 +2174,7 @@ void FolderPage() {
             if (Button(g.dlss ? "Reinstall DLSS..." : "Install DLSS from NVIDIA...", !g.dlss_busy && !g.readonly)) {
                 g.dlss_dialog = true;
                 g.dlss_accept = false;
+                g.dlss_fg = g.dlss_fg_installed;
             }
             if (g.dlss) {
                 ImGui::SameLine();
@@ -1842,14 +2212,14 @@ void FolderPage() {
             RowLabel("Python 3", "Runs the game patch and mod tools before each start (tools/*.py). Leave empty to "
                                  "use the Python included in the release (the python folder), or one installed on this PC.");
             if (g.python_buf[0] == 0 && !g.ls.python.empty()) std::snprintf(g.python_buf, sizeof(g.python_buf), "%s", g.ls.python.c_str());
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - S(90));
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - S(98));
             if (ImGui::InputTextWithHint("##python", g.python.shown.c_str(), g.python_buf, sizeof(g.python_buf))) {
                 g.ls.python = Trim(g.python_buf);
                 SaveLauncher();
                 RefreshChecks(true);
             }
             ImGui::SameLine();
-            if (Button("Browse...##py", !g.readonly)) {
+            if (Button("Browse...##py", true)) {
                 std::string chosen;
                 if (PickFile(chosen, L"Choose python.exe", L"python.exe", L"python*.exe")) {
                     g.ls.python = chosen;
@@ -1862,7 +2232,7 @@ void FolderPage() {
             RowLabel("Libraries folder", "Where SDL3.dll and the other libraries of the build are (MSYS2 CLANG64 "
                                          "bin). Empty: next to the game, then C:\\msys64\\clang64\\bin.");
             if (g.dll_buf[0] == 0 && !g.ls.dll_dir.empty()) std::snprintf(g.dll_buf, sizeof(g.dll_buf), "%s", g.ls.dll_dir.c_str());
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - S(90));
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - S(98));
             const std::string dll_hint = g.dlls.empty() ? std::string("not found") : PathText(g.dlls);
             if (ImGui::InputTextWithHint("##dlls", dll_hint.c_str(), g.dll_buf, sizeof(g.dll_buf))) {
                 g.ls.dll_dir = Trim(g.dll_buf);
@@ -1870,7 +2240,7 @@ void FolderPage() {
                 RefreshChecks(true);
             }
             ImGui::SameLine();
-            if (Button("Browse...##dll", !g.readonly)) {
+            if (Button("Browse...##dll", true)) {
                 std::string chosen;
                 if (PickFolder(chosen, L"Choose the folder with SDL3.dll")) {
                     g.ls.dll_dir = chosen;
@@ -1895,21 +2265,20 @@ void ControllersPage() {
         for (const auto& c : g.controllers) {
             StatusLine(true, c.name, c.ids);
         }
-        if (ImGui::SmallButton("Refresh")) ScanControllers(true);
+        if (Button("Refresh")) ScanControllers(true);
         EndCard();
     }
     if (BeginCard("padmap", "Buttons")) {
         std::vector<std::string> items;
         for (const auto& p : kPadButtons) items.push_back(p.label);
-        if (ImGui::BeginTable("padtable", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+        if (ImGui::BeginTable("padtable", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
             ImGui::TableSetupColumn("Game action", ImGuiTableColumnFlags_WidthStretch, 1.2f);
             ImGui::TableSetupColumn("PS4 button", ImGuiTableColumnFlags_WidthStretch, 0.7f);
             ImGui::TableSetupColumn("Controller button", ImGuiTableColumnFlags_WidthStretch, 1.2f);
-            ImGui::TableHeadersRow();
+            CellHeaders();
             bool changed = false;
             for (int k = 0; k < 16; ++k) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
+                CellRow();
                 ImGui::AlignTextToFramePadding();
                 TextColored(kText, kActions[k].label);
                 ImGui::TableSetColumnIndex(1);
@@ -1926,7 +2295,7 @@ void ControllersPage() {
                     changed = true;
                 }
             }
-            ImGui::EndTable();
+            EndRows();
             if (changed) g_input.Save(g.paths.InputIni());
         }
         EndCard();
@@ -1959,19 +2328,17 @@ std::string KeyLabel(const std::string& name) {
 
 void KeyboardPage() {
     PageTitle("Keyboard and mouse", "Click a key to change it, then press the new key or mouse button "
-                                    "(Escape cancels). A key used by another action moves here. The in-game "
-                                    "menu's KEYBOARD tab edits the same file (input.ini).");
+                                    "(Escape cancels). A key used by another action moves here.");
     ReloadInput();
     if (BeginCard("keys", "Keys")) {
-        if (ImGui::BeginTable("keytable", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+        if (ImGui::BeginTable("keytable", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
             ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 1.4f);
             ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthStretch, 1.0f);
             ImGui::TableSetupColumn("Second key", ImGuiTableColumnFlags_WidthStretch, 1.0f);
             ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, S(30));
-            ImGui::TableHeadersRow();
+            CellHeaders();
             for (const int k : kKeyboardOrder) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
+                CellRow();
                 ImGui::AlignTextToFramePadding();
                 TextColored(kText, kActions[k].label);
                 if (kActions[k].button) {
@@ -1983,9 +2350,9 @@ void KeyboardPage() {
                     const bool waiting = g.capture_action == k && g.capture_slot == s;
                     const std::string label = (waiting ? std::string("press a key...") : KeyLabel(g_input.keys[k][s])) +
                                               "##key" + std::to_string(k) + "_" + std::to_string(s);
-                    ImGui::PushStyleColor(ImGuiCol_Button, waiting ? kCrimson : C(44, 34, 29));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, waiting ? kCrimsonHi : C(70, 52, 42));
-                    if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0)) && !g.readonly) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, waiting ? kCrimson : C(22, 19, 17));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, waiting ? kCrimsonHi : C(104, 66, 40));
+                    if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0))) {
                         g.capture_action = k;
                         g.capture_slot = s;
                         g.capture_armed = false;
@@ -2002,7 +2369,7 @@ void KeyboardPage() {
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove the second key");
                 }
             }
-            ImGui::EndTable();
+            EndRows();
         }
         EndCard();
     }
@@ -2011,9 +2378,20 @@ void KeyboardPage() {
             RowLabel("Mouse look", "Moving the mouse turns the camera (as the right stick).");
             if (Toggle("##look", &g_input.mouse_look)) g_input.Save(g.paths.InputIni());
             RowLabel("Sensitivity", "Camera turn per mouse movement.");
-            if (ImGui::SliderFloat("##sens", &g_input.sensitivity, 0.1f, 5.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp) ||
-                ImGui::IsItemDeactivatedAfterEdit())
-                if (!ImGui::IsItemActive()) g_input.Save(g.paths.InputIni());
+            {
+                int tenths = std::clamp(int(g_input.sensitivity * 10.0f + 0.5f), 1, 50);
+                char text[16];
+                std::snprintf(text, sizeof(text), "%.1f", double(tenths) * 0.1);
+                static bool moved = false;  // saved once, when the mouse lets go
+                if (SliderRow("##sens", &tenths, 1, 50, text)) {
+                    g_input.sensitivity = float(tenths) * 0.1f;
+                    moved = true;
+                }
+                if (moved && !ImGui::IsMouseDown(0)) {
+                    moved = false;
+                    g_input.Save(g.paths.InputIni());
+                }
+            }
             RowLabel("Invert mouse up / down", nullptr);
             if (Toggle("##minv", &g_input.mouse_invert)) g_input.Save(g.paths.InputIni());
             EndRows();
@@ -2024,7 +2402,7 @@ void KeyboardPage() {
     // The key capture dialog.
     if (g.capture_action >= 0) ImGui::OpenPopup("capture");
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (ImGui::BeginPopupModal("capture", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+    if (BeginDialog("capture")) {
         if (g.capture_action < 0) {
             ImGui::CloseCurrentPopup();
         } else {
@@ -2033,16 +2411,16 @@ void KeyboardPage() {
                 TextColored(kGold, kActions[g.capture_action].label);
             }
             TextColored(kText, g.capture_slot ? "Press the second key or mouse button" : "Press a key or mouse button");
-            TextColored(kMuted, "Escape cancels. Insert is the in-game menu's key and cannot be bound.");
+            TextColored(kMuted, "Escape cancels. F10 and Insert open the in-game menu and cannot be bound.");
             ImGui::Dummy(ImVec2(0, S(6)));
-            if (ImGui::Button("Cancel")) g.capture_action = -1;
+            if (Button("Cancel")) g.capture_action = -1;
             const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
             g.capture_cancel = ImVec4(a.x, a.y, b.x, b.y);
         }
         ImGui::EndPopup();
     }
     if (g.confirm_reset_keys) ImGui::OpenPopup("reset_keys");
-    if (ImGui::BeginPopupModal("reset_keys", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+    if (BeginDialog("reset_keys")) {
         TextColored(kText, "Reset every key and the mouse settings to the defaults (the PC version's layout)?");
         if (PrimaryButton("Reset", ImVec2(S(120), 0), true, 18.0f)) {
             std::string pads[16];
@@ -2056,7 +2434,7 @@ void KeyboardPage() {
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
+        if (Button("Cancel")) {
             g.confirm_reset_keys = false;
             ImGui::CloseCurrentPopup();
         }
@@ -2100,7 +2478,9 @@ void ModsPage() {
         ImGui::SameLine();
         {
             FontScope f(g.font_medium, 20.0f);
-            TextColored(g.mods.enabled ? kText : kMuted, g.mods.enabled ? "Mods on" : "Mods off (the game as it is)");
+            TextColored(g.mods.enabled ? kText : kMuted, g.mods.enabled                       ? "Mods on"
+                                                          : g.ls.weapon_affinity == "normal" ? "Mods off (the game as it is)"
+                                                                                             : "Mods off (weapon affinity stays changed)");
         }
         ImGui::SameLine(0, S(20));
         if (Button("Open mods folder")) {
@@ -2109,7 +2489,7 @@ void ModsPage() {
             OpenInShell(g.paths.Mods());
         }
         ImGui::SameLine();
-        if (Button("Install from .zip...", !g.busy && g.python.ok && !g.readonly)) {
+        if (Button("Install from .zip...", !g.busy && g.python.ok)) {
             std::string chosen;
             if (PickFolder(chosen, L"Choose a mod (.zip)", true))
                 RunPython({(g.paths.port / L"tools" / L"dw8_mods.py").wstring(), L"install", TextPath(chosen).wstring(),
@@ -2117,7 +2497,7 @@ void ModsPage() {
                           &g.mods_output);
         }
         ImGui::SameLine();
-        if (Button("Install from folder...", !g.busy && g.python.ok && !g.readonly)) {
+        if (Button("Install from folder...", !g.busy && g.python.ok)) {
             std::string chosen;
             if (PickFolder(chosen, L"Choose a mod folder (with mod.json or LINKDATA<n>\\)"))
                 RunPython({(g.paths.port / L"tools" / L"dw8_mods.py").wstring(), L"install", TextPath(chosen).wstring(),
@@ -2125,7 +2505,7 @@ void ModsPage() {
                           &g.mods_output);
         }
         ImGui::SameLine();
-        if (Button("Check", !g.busy && g.python.ok && !g.readonly))
+        if (Button("Check", !g.busy && g.python.ok))
             RunPython({(g.paths.port / L"tools" / L"dw8_mods.py").wstring(), L"build", L"--data", g.paths.data.wstring(),
                        L"--game", g.game_dir.wstring(), L"--mods", g.paths.Mods().wstring(), L"--config",
                        g.paths.ModsConfig().wstring(), L"--out", g.paths.ModsBuild().wstring()},
@@ -2155,6 +2535,26 @@ void ModsPage() {
             }
         EndCard();
     }
+    // Game patches, not archive entries: they do not depend on the switch above.
+    if (BeginCard("modrules", "Gameplay")) {
+        if (BeginRows("modrules_rows")) {
+            RowLabel("Weapon affinity",
+                     "The Heaven, Earth and Man advantage between your weapon and an officer's. \"No affinity\": all "
+                     "weapons count as equal, for you and for them. Works with the mods switched off too; from the "
+                     "next start of the game. New: please report how it plays. After the affinity option of zmod by Fragonite.");
+            const std::vector<Choice> affinity = {{"normal", "Normal (the game as it is)"},
+                                                  {"neutral", "No affinity"}};
+            int index = ChoiceIndex(g.ls.weapon_affinity, affinity, 0);
+            std::vector<std::string> items;
+            for (const auto& c : affinity) items.push_back(c.label);
+            if (Combo("##affinity", &index, items, true)) {
+                g.ls.weapon_affinity = affinity[size_t(index)].value;
+                SaveLauncher();
+            }
+            EndRows();
+        }
+        EndCard();
+    }
     if (g.mods.mods.empty()) {
         InfoNote("No mods yet. Put each mod in its own folder in " + PathText(g.paths.Mods()) +
                      " (mod.json + LINKDATA<n>/<entry>.bin files), or install a .zip. See docs/DW8_MODS.md.",
@@ -2167,7 +2567,7 @@ void ModsPage() {
         ImGui::PushID(k);
         const std::string card = "mod" + std::to_string(k);
         if (BeginCard(card.c_str())) {
-            const float right = S(150);
+            const float right = S(168);
             ImGui::BeginGroup();
             if (Toggle("##on", &m.enabled)) changed = true;
             ImGui::EndGroup();
@@ -2225,7 +2625,7 @@ void ModsPage() {
             ImGui::SameLine();
             if (ImGui::ArrowButton("##down", ImGuiDir_Down) && k + 1 < int(g.mods.mods.size())) { move_from = k; move_to = k + 1; }
             ImGui::SameLine();
-            if (ImGui::SmallButton("Folder")) OpenInShell(m.dir);
+            if (Button("Folder")) OpenInShell(m.dir);
             ImGui::EndGroup();
             EndCard();
         }
@@ -2255,6 +2655,8 @@ void ModsPage() {
     }
 }
 
+#include "dw8_launcher_saves.inc"
+
 void SavesPage() {
     PageTitle("Saves", "Your saves (user/savedata) and copies of them (user/savedata_backups, shared with the "
                        "game's own backups and tools/dw8_save_backup.py). A restore first backs up the saves it "
@@ -2266,7 +2668,7 @@ void SavesPage() {
         g.backups = ListBackups(g.paths);
     }
     if (!g.save_message.empty()) InfoNote(g.save_message, kOk);
-    if (BeginCard("saves", "Saves")) {
+    if (BeginCard("saves", "Your saves")) {
         if (g.saves.empty()) Wrapped(kMuted, "No saves yet: they appear after the game saves for the first time.");
         for (const auto& s : g.saves) {
             ImGui::PushID(s.name.c_str());
@@ -2286,18 +2688,19 @@ void SavesPage() {
             if (!s.detail.empty()) Wrapped(kMuted, s.detail);
             TextColored(kMuted, "Last saved " + s.modified + "   " + FormatBytes(s.bytes));
             ImGui::EndGroup();
-            ImGui::SameLine(ImGui::GetWindowWidth() - S(110));
-            if (ImGui::SmallButton("Folder")) OpenInShell(s.dir);
+            ImGui::SameLine(ImGui::GetWindowWidth() - S(18) - ImGui::CalcTextSize("Folder").x - 2 * ImGui::GetStyle().FramePadding.x);
+            if (Button("Folder")) OpenInShell(s.dir);
             ImGui::PopID();
-            ImGui::Separator();
+            if (&s != &g.saves.back()) ImGui::Separator();
         }
         EndCard();
     }
+    PcSaveCard();
     if (BeginCard("backups", "Backups")) {
         ImGui::SetNextItemWidth(S(320));
         ImGui::InputTextWithHint("##label", "Label (optional), e.g. before chapter 5", g.backup_label, sizeof(g.backup_label));
         ImGui::SameLine();
-        if (PrimaryButton("Back up now", ImVec2(S(150), 0), !g.saves.empty() && !g.readonly, 18.0f)) {
+        if (PrimaryButton("Back up now", ImVec2(S(150), 0), !g.saves.empty(), 18.0f)) {
             BackupSaves(g.paths, Trim(g.backup_label), g.save_message);
             g.backup_label[0] = 0;
             g.saves_scanned = -100.0;
@@ -2323,27 +2726,27 @@ void SavesPage() {
             ImGui::SetNextItemWidth(S(140));
             if (Combo("##keep", &index, items)) SetGame("save_backups", keep[size_t(index)].value);
             ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
             TextColored(kMuted, "(only when the saves changed; \"before restore\" copies are kept)");
         }
         ImGui::Dummy(ImVec2(0, S(6)));
         if (g.backups.empty()) Wrapped(kMuted, "No backups yet.");
         if (!g.backups.empty() &&
-            ImGui::BeginTable("backuptable", 5, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+            ImGui::BeginTable("backuptable", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
             ImGui::TableSetupColumn("Created", ImGuiTableColumnFlags_WidthStretch, 0.9f);
             ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthStretch, 1.4f);
             ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthStretch, 0.5f);
-            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, S(200));
-            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, S(4));
-            ImGui::TableHeadersRow();
+            ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, S(228));
+            CellHeaders();
             for (int k = 0; k < int(g.backups.size()); ++k) {
                 const auto& b = g.backups[size_t(k)];
                 ImGui::PushID(k);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
+                CellRow();
                 ImGui::AlignTextToFramePadding();
                 TextColored(kText, b.created);
                 ImGui::TableSetColumnIndex(1);
                 ImGui::AlignTextToFramePadding();
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + S(2));
                 if (b.before_restore) {
                     Badge("before restore", kWarn);
                     ImGui::SameLine();
@@ -2356,20 +2759,20 @@ void SavesPage() {
                 ImGui::AlignTextToFramePadding();
                 TextColored(kMuted, FormatBytes(b.bytes));
                 ImGui::TableSetColumnIndex(3);
-                if (Button("Restore", !g.running && !g.readonly)) g.confirm_restore = k;
+                if (Button("Restore", !g.running)) g.confirm_restore = k;
                 ImGui::SameLine();
-                if (Button("Delete", !g.readonly)) g.confirm_delete = k;
+                if (Button("Delete", true)) g.confirm_delete = k;
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Folder")) OpenInShell(b.dir);
+                if (Button("Folder")) OpenInShell(b.dir);
                 ImGui::PopID();
             }
-            ImGui::EndTable();
+            EndRows();
         }
         if (g.running) Wrapped(kMuted, "Restoring is possible once the game is closed.");
         EndCard();
     }
     if (g.confirm_restore >= 0) ImGui::OpenPopup("restore");
-    if (ImGui::BeginPopupModal("restore", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+    if (BeginDialog("restore")) {
         if (g.confirm_restore < int(g.backups.size())) {
             const auto& b = g.backups[size_t(g.confirm_restore)];
             TextColored(kText, "Replace your saves with the backup of " + b.created + "?");
@@ -2382,14 +2785,14 @@ void SavesPage() {
             }
             ImGui::SameLine();
         }
-        if (ImGui::Button("Cancel")) {
+        if (Button("Cancel")) {
             g.confirm_restore = -1;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
     }
     if (g.confirm_delete >= 0) ImGui::OpenPopup("delete_backup");
-    if (ImGui::BeginPopupModal("delete_backup", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+    if (BeginDialog("delete_backup")) {
         if (g.confirm_delete < int(g.backups.size())) {
             const auto& b = g.backups[size_t(g.confirm_delete)];
             TextColored(kText, "Delete the backup of " + b.created + "?");
@@ -2401,7 +2804,7 @@ void SavesPage() {
             }
             ImGui::SameLine();
         }
-        if (ImGui::Button("Cancel")) {
+        if (Button("Cancel")) {
             g.confirm_delete = -1;
             ImGui::CloseCurrentPopup();
         }
@@ -2469,16 +2872,15 @@ void AchievementsPage() {
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const float w = ImGui::GetContentRegionAvail().x;
         ImDrawList* d = ImGui::GetWindowDrawList();
-        d->AddRectFilled(p, ImVec2(p.x + w, p.y + S(8)), C(48, 38, 32), S(4));
-        d->AddRectFilled(p, ImVec2(p.x + w * frac, p.y + S(8)), kCrimson, S(4));
+        d->AddRectFilled(p, ImVec2(p.x + w, p.y + S(8)), C(12, 10, 9));
+        d->AddRectFilledMultiColor(p, ImVec2(p.x + w * frac, p.y + S(8)), Look::HotLow, Look::Amber, Look::Amber, Look::HotLow);
+        d->AddLine(ImVec2(p.x, p.y + S(8)), ImVec2(p.x + w, p.y + S(8)), Fade(Look::Line, 0.7f), std::max(1.0f, S(1)));
         ImGui::Dummy(ImVec2(w, S(14)));
         const char* filters[] = {"All", "Unlocked", "Locked"};
         for (int k = 0; k < 3; ++k) {
             if (k) ImGui::SameLine();
             const bool on = g.achievement_filter == k;
-            ImGui::PushStyleColor(ImGuiCol_Button, on ? kCrimson : C(44, 34, 29));
-            if (ImGui::Button(filters[k])) g.achievement_filter = k;
-            ImGui::PopStyleColor();
+            if (CellButton(filters[k], on)) g.achievement_filter = k;
         }
         ImGui::EndGroup();
         EndCard();
@@ -2497,7 +2899,7 @@ void AchievementsPage() {
                 if (icon.srv) {
                     // The trophy's own picture; grey while locked.
                     ImGui::GetWindowDrawList()->AddImageRounded(Tex(icon), p, ImVec2(p.x + S(56), p.y + S(56)), ImVec2(0, 0),
-                                                                ImVec2(1, 1), a.done ? IM_COL32_WHITE : C(90, 90, 90, 255), S(6));
+                                                                ImVec2(1, 1), a.done ? IM_COL32_WHITE : C(90, 90, 90, 255), 0.0f);
                     ImGui::Dummy(ImVec2(S(56), S(56)));
                 } else {
                     DrawTrophy(ImGui::GetWindowDrawList(), ImVec2(p.x + S(24), p.y + S(26)), S(18), a.done);
@@ -2531,12 +2933,14 @@ void AchievementsPage() {
     }
 }
 
+#include "dw8_launcher_dlc.inc"
+
 // ---------------------------------------------------------------------------------------------
 // Frame
 
-enum Page { PagePlay, PageFolder, PageSettings, PageControllers, PageKeyboard, PageMods, PageSaves, PageAchievements, PageCount };
-const char* kPageNames[PageCount] = {"Play", "Game folder", "Settings", "Controllers", "Keyboard", "Mods", "Saves", "Achievements"};
-const char* kPageFiles[PageCount] = {"play", "folder", "settings", "controllers", "keyboard", "mods", "saves", "achievements"};
+enum Page { PagePlay, PageFolder, PageSettings, PageControllers, PageKeyboard, PageMods, PageDlc, PageSaves, PageAchievements, PageCount };
+const char* kPageNames[PageCount] = {"Play", "Game folder", "Settings", "Controllers", "Keyboard", "Mods", "DLC", "Saves", "Achievements"};
+const char* kPageFiles[PageCount] = {"play", "folder", "settings", "controllers", "keyboard", "mods", "dlc", "saves", "achievements"};
 
 void MenuIcon(ImDrawList* d, int id, ImVec2 c, ImU32 ink, float s) {
     switch (id) {
@@ -2577,6 +2981,11 @@ void MenuIcon(ImDrawList* d, int id, ImVec2 c, ImU32 ink, float s) {
         d->AddPolyline(std::vector<ImVec2>{{c.x - 8 * s, c.y + 4 * s}, {c.x, c.y + 8 * s}, {c.x + 8 * s, c.y + 4 * s}}.data(), 3, ink, 0, 2 * s);
         break;
     }
+    case PageDlc:  // an arrow into a tray
+        d->AddLine({c.x, c.y - 9 * s}, {c.x, c.y}, ink, 2.6f * s);
+        d->AddTriangleFilled({c.x - 5 * s, c.y - 2 * s}, {c.x + 5 * s, c.y - 2 * s}, {c.x, c.y + 4 * s}, ink);
+        d->AddPolyline(std::vector<ImVec2>{{c.x - 8 * s, c.y + 2 * s}, {c.x - 8 * s, c.y + 8 * s}, {c.x + 8 * s, c.y + 8 * s}, {c.x + 8 * s, c.y + 2 * s}}.data(), 4, ink, 0, 2 * s);
+        break;
     case PageSaves:
         d->AddRect({c.x - 7 * s, c.y - 8 * s}, {c.x + 7 * s, c.y + 8 * s}, ink, 1.5f * s, 0, 2 * s);
         d->AddRectFilled({c.x - 4 * s, c.y - 8 * s}, {c.x + 3 * s, c.y - 3 * s}, ink);
@@ -2595,21 +3004,15 @@ void MenuIcon(ImDrawList* d, int id, ImVec2 c, ImU32 ink, float s) {
 
 bool MenuEntry(int id, const char* label, bool selected, float width) {
     const ImVec2 a = ImGui::GetCursorScreenPos();
-    const ImVec2 size{width, S(46)};
+    const ImVec2 size{width, S(40)};
     const bool clicked = ImGui::InvisibleButton(label, size);
+    Spot(std::string("page:") + label);
     const bool hovered = ImGui::IsItemHovered();
     const ImVec2 b{a.x + size.x, a.y + size.y};
     ImDrawList* d = ImGui::GetWindowDrawList();
-    if (selected) {
-        d->AddRectFilledMultiColor(a, b, C(150, 30, 23, 235), C(96, 20, 16, 160), C(96, 20, 16, 160), C(150, 30, 23, 235));
-        d->AddRectFilled(a, ImVec2(a.x + S(4), b.y), kGold);
-    } else if (hovered) {
-        d->AddRectFilled(a, b, C(255, 255, 255, 14));
-    }
-    MenuIcon(d, id, ImVec2(a.x + S(30), a.y + size.y * 0.5f), selected ? kGold : hovered ? kText : kMuted, g.scale * 0.85f);
-    FontScope f(g.font_medium, 21.0f);
-    const ImVec2 ts = ImGui::CalcTextSize(label);
-    d->AddText(ImVec2(a.x + S(54), a.y + (size.y - ts.y) * 0.5f), selected ? C(255, 246, 228) : hovered ? kText : kMuted, label);
+    MenuCell(d, a, b, selected, hovered);
+    MenuIcon(d, id, ImVec2(a.x + S(22), a.y + size.y * 0.5f), selected ? Look::HotInk : hovered ? Look::Amber : Look::SilverDim, g.scale * 0.8f);
+    SmallCaps(d, S(20), ImVec2(a.x + S(42), std::floor(a.y + size.y * 0.5f - S(20) * 0.56f)), label, selected ? Letters::Ink : Letters::Silver);
     return clicked;
 }
 
@@ -2617,21 +3020,9 @@ void TitleBar(float width) {
     const float h = S(38);
     ImDrawList* d = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetWindowPos();
-    d->AddRectFilled(p, ImVec2(p.x + width, p.y + h), C(8, 6, 5));
-    d->AddLine(ImVec2(p.x, p.y + h - 1), ImVec2(p.x + width, p.y + h - 1), C(60, 40, 28));
-    // The game's own icon from the player's dump when there is one (the port ships a neutral one).
-    std::error_code icon_ec;
-    const fs::path game_icon = g.game_dir / L"sce_sys" / L"icon0.png";
-    const Texture icon = LoadTexture(!g.game_dir.empty() && fs::is_regular_file(game_icon, icon_ec)
-                                         ? game_icon : g.paths.port / L"launcher" / L"dw8.png");
-    float x = S(12);
-    if (icon.srv) {
-        d->AddImage(Tex(icon), ImVec2(p.x + x, p.y + S(7)), ImVec2(p.x + x + S(24), p.y + S(31)));
-        x += S(32);
-    }
     {
-        FontScope f(g.font_medium, 18.0f);
-        d->AddText(ImVec2(p.x + x, p.y + (h - ImGui::GetFontSize()) * 0.5f), kMuted, "DYNASTY WARRIORS 8  |  PC PORT LAUNCHER");
+        FontScope f(g.font_medium, 17.0f);
+        d->AddText(ImVec2(p.x + S(Look::DiscEdge + 22), p.y + S(12)), Fade(Look::Silver, 0.62f), "Native PC port of the PS4 version (CUSA00365)");
     }
     const float bw = S(46);
     g.button_area = bw * 3;
@@ -2660,34 +3051,15 @@ void TitleBar(float width) {
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h));
 }
 
-void Hero(float width) {
-    const float h = S(150);
-    const ImVec2 a = ImGui::GetCursorScreenPos(), b{a.x + width, a.y + h};
+// The game's name on the disc, above the pages.
+void Hero() {
     ImDrawList* d = ImGui::GetWindowDrawList();
-    // The game's own artwork from the user's dump (sce_sys/pic1.png), never shipped with the port.
-    Texture art;
-    if (!g.game_dir.empty()) art = LoadTexture(g.game_dir / L"sce_sys" / L"pic1.png");
-    if (art.srv) DrawCover(d, art, a, b, C(255, 255, 255, 235));
-    else d->AddRectFilledMultiColor(a, b, C(90, 18, 14), C(30, 10, 8), C(14, 8, 6), C(60, 14, 10));
-    d->AddRectFilledMultiColor(a, ImVec2(a.x + width * 0.75f, b.y), C(8, 5, 4, 235), C(8, 5, 4, 0), C(8, 5, 4, 0), C(8, 5, 4, 235));
-    d->AddRectFilledMultiColor(ImVec2(a.x, b.y - h * 0.45f), b, C(13, 10, 9, 0), C(13, 10, 9, 0), C(13, 10, 9, 255), C(13, 10, 9, 255));
-    {
-        FontScope f(g.font_bold, 52.0f);
-        const ImVec2 t{a.x + S(32), a.y + S(26)};
-        d->AddText(ImVec2(t.x + S(2), t.y + S(2)), C(0, 0, 0, 200), "DYNASTY WARRIORS 8");
-        d->AddText(t, kGold, "DYNASTY WARRIORS 8");
-    }
-    {
-        FontScope f(g.font_medium, 22.0f);
-        d->AddText(ImVec2(a.x + S(34), a.y + S(86)), kText, "Xtreme Legends Complete Edition");
-    }
-    {
-        FontScope f(g.font_text, 14.0f);
-        d->AddText(ImVec2(a.x + S(35), a.y + S(114)), kMuted, "Native PC port of the PS4 version (CUSA00365)");
-    }
-    d->AddRectFilled(ImVec2(a.x, b.y - S(3)), ImVec2(b.x, b.y), kCrimson);
-    d->AddRectFilled(ImVec2(a.x, b.y - S(3)), ImVec2(a.x + width * 0.22f, b.y), kGold);
-    ImGui::Dummy(ImVec2(width, h));
+    const ImVec2 p = ImGui::GetWindowPos();
+    SmallCaps(d, S(37), ImVec2(p.x + S(18), p.y + S(22)), "Dynasty");
+    SmallCaps(d, S(37), ImVec2(p.x + S(18), p.y + S(58)), "Warriors 8");
+    FadeLine(d, p.x + S(18), p.x + S(212), p.y + S(103), Look::Line);
+    FontScope f(g.font_medium, 16.5f);
+    d->AddText(ImVec2(p.x + S(19), p.y + S(109)), Look::SilverDim, "Xtreme Legends Complete Edition");
 }
 
 void Frame() {
@@ -2706,15 +3078,32 @@ void Frame() {
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PopStyleVar();
     const float width = ImGui::GetWindowSize().x;
+    const ImVec2 origin = ImGui::GetWindowPos();
+    const float height = ImGui::GetWindowSize().y;
+    {
+        auto& r = Look::rows;  // a row keeps the orange cell until the mouse is on another
+        r.hovered = r.hovered_next ? r.hovered_next : g.page == PageSettings ? r.hovered : 0;
+        r.hovered_next = 0;
+    }
+    const float menu_w = S(Look::DiscEdge - Look::DiscBand), menu_y = S(148), entry = S(46);
+    const float glow_to = menu_y + entry * float(g.page) + S(20);
+    float& glow = Look::glow_y;  // glides to the page chosen
+    glow = g.readonly || glow <= 0.0f ? glow_to : glow + (glow_to - glow) * (1.0f - std::exp(-ImGui::GetIO().DeltaTime * 18.0f));
+    DrawBackdrop(ImGui::GetWindowDrawList(), origin, ImVec2(width, height), g.page == PagePlay);
+    DrawDisc(ImGui::GetWindowDrawList(), origin, height, glow);
     TitleBar(width);
-    Hero(width);
+    Hero();
 
-    const float menu_w = S(232);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, kPanel);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, S(10)));
+    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + menu_y));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, C(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(S(10), S(6)));
     ImGui::BeginChild("menu", ImVec2(menu_w, 0), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
     for (int i = 0; i < PageCount; ++i) {
-        if (MenuEntry(i, kPageNames[i], g.page == i, menu_w)) {
+        ImGui::SetCursorPosX(S(14));
+        // As wide as the disc is at its height.
+        const float room = EdgeX(ImGui::GetCursorScreenPos().y - origin.y + S(20), height) - S(Look::DiscBand + 14 + 9);
+        if (MenuEntry(i, kPageNames[i], g.page == i, room)) {
             g.page = i;
             g.capture_action = -1;
             SaveLauncher();
@@ -2730,15 +3119,15 @@ void Frame() {
         ImGui::SetCursorPosX(S(32));
         TextColored(kMuted, g.running ? "Game running" : g.busy ? "Preparing..." : "Game not running");
         ImGui::SetCursorPosX(S(18));
-        FontScope f(g.font_text, 13.0f);
-        TextColored(C(110, 100, 90), std::string("dw8port launcher ") + kVersion);
+        FontScope f(g.font_text, 15.1f);
+        TextColored(C(118, 110, 101), std::string("PC port launcher ") + kVersion);
     }
     ImGui::EndChild();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(2);
     ImGui::PopStyleColor();
-    ImGui::SameLine(0, 0);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, kBg);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(26), S(18)));
+    ImGui::SetCursorScreenPos(ImVec2(origin.x + S(Look::DiscEdge), origin.y + S(38)));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, C(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(22), S(8)));
     ImGui::BeginChild("content", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
     switch (g.page) {
     case PagePlay: PlayPage(); break;
@@ -2747,12 +3136,13 @@ void Frame() {
     case PageControllers: ControllersPage(); break;
     case PageKeyboard: KeyboardPage(); break;
     case PageMods: ModsPage(); break;
+    case PageDlc: DlcPage(); break;
     case PageSaves: SavesPage(); break;
     default: AchievementsPage(); break;
     }
     // Dialogs of the whole window.
     if (g.confirm_stop) ImGui::OpenPopup("stop");
-    if (ImGui::BeginPopupModal("stop", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+    if (BeginDialog("stop")) {
         TextColored(kText, "Stop the game now? Progress since the last save is lost.");
         if (PrimaryButton("Stop the game", ImVec2(S(160), 0), true, 18.0f)) {
             StopGame();
@@ -2760,7 +3150,7 @@ void Frame() {
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
+        if (Button("Cancel")) {
             g.confirm_stop = false;
             ImGui::CloseCurrentPopup();
         }
@@ -2768,26 +3158,27 @@ void Frame() {
     }
     if (g.dlss_dialog) ImGui::OpenPopup("dlss_install");
     ImGui::SetNextWindowSize(ImVec2(S(640), 0));
-    if (ImGui::BeginPopupModal("dlss_install", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+    if (BeginDialog("dlss_install")) {
         {
-            FontScope f(g.font_medium, 20.0f);
+            FontScope f(g.font_bold, 24.0f);
             TextColored(kGold, "Install NVIDIA DLSS");
         }
         Wrapped(kText,
                 "DLSS is NVIDIA software. It is not part of this port and is not shipped with it. The launcher "
-                "downloads nvngx_dlss.dll (59 MB) directly from NVIDIA's official DLSS repository (github.com/NVIDIA/DLSS, release " +
+                "downloads nvngx_dlss.dll (59 MB), and nvngx_dlssg.dll (8 MB) for frame generation, directly from NVIDIA's official DLSS repository (github.com/NVIDIA/DLSS, release " +
                 std::string(kDlssRelease) +
                 ") into the game's folder, and keeps each file only if it matches NVIDIA's published file "
                 "(SHA-256).");
         Wrapped(kMuted,
                 "These files are licensed to you by NVIDIA Corporation under the NVIDIA RTX SDKs License, not under "
                 "this port's license. This project is not affiliated with or endorsed by NVIDIA. Needs a GeForce RTX "
-                "graphics card; other cards use FSR 3.1. The port uses DLSS as DLAA (anti-aliasing at native resolution).");
+                "graphics card; other cards use FSR 3.1. The port uses DLSS as DLAA (anti-aliasing at native resolution), for upscaling and for frame generation.");
         if (Button("Read NVIDIA's license")) OpenInShell(fs::path(Widen(kDlssLicenseUrl)));
         ImGui::SameLine();
         if (Button("Open NVIDIA's repository")) OpenInShell(fs::path(Widen(kDlssRepoUrl)));
         ImGui::Dummy(ImVec2(0, S(6)));
-        ImGui::Checkbox("I have read NVIDIA's license and accept it for these files", &g.dlss_accept);
+        TickLine("Also install DLSS Frame Generation (GeForce RTX 40 or newer; other cards can use FSR 3.1)", &g.dlss_fg);
+        TickLine("I have read NVIDIA's license and accept it for these files", &g.dlss_accept);
         ImGui::Dummy(ImVec2(0, S(6)));
         if (PrimaryButton("Download from NVIDIA", ImVec2(S(220), 0), g.dlss_accept && !g.dlss_busy && !g.running, 18.0f)) {
             InstallDlss(g.dlss_fg);
@@ -2795,7 +3186,7 @@ void Frame() {
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
+        if (Button("Cancel")) {
             g.dlss_dialog = false;
             ImGui::CloseCurrentPopup();
         }
@@ -2804,9 +3195,9 @@ void Frame() {
     }
     if (g.hd_dialog) ImGui::OpenPopup("hd_build");
     ImGui::SetNextWindowSize(ImVec2(S(680), 0));
-    if (ImGui::BeginPopupModal("hd_build", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+    if (BeginDialog("hd_build")) {
         {
-            FontScope f(g.font_medium, 20.0f);
+            FontScope f(g.font_bold, 24.0f);
             TextColored(kGold, "Build HD textures");
         }
         Wrapped(kText,
@@ -2864,7 +3255,7 @@ void Frame() {
         const bool need_accept = !have || need > 0;
         if (need_accept) {
             ImGui::Dummy(ImVec2(0, S(4)));
-            ImGui::Checkbox("I have read the model's license (CC BY-NC-SA 4.0, non-commercial) and accept it for this download",
+            TickLine("I have read the model's license (CC BY-NC-SA 4.0, non-commercial) and accept it for this download",
                             &g.hd_accept);
         }
         ImGui::Dummy(ImVec2(0, S(6)));
@@ -2876,7 +3267,7 @@ void Frame() {
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button(have && left == 0 ? "Close" : "Cancel")) {
+        if (Button(have && left == 0 ? "Close" : "Cancel")) {
             g.hd_dialog = false;
             ImGui::CloseCurrentPopup();
         }
@@ -2884,7 +3275,7 @@ void Frame() {
         ImGui::EndPopup();
     }
     if (g.want_close) ImGui::OpenPopup("close");
-    if (ImGui::BeginPopupModal("close", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+    if (BeginDialog("close")) {
         TextColored(kText, "The game is still starting. Close the launcher anyway? (The game keeps running.)");
         if (PrimaryButton("Close", ImVec2(S(120), 0), true, 18.0f)) {
             g.want_close = false;
@@ -2892,7 +3283,7 @@ void Frame() {
             PostQuitMessage(0);
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel")) {
+        if (Button("Cancel")) {
             g.want_close = false;
             ImGui::CloseCurrentPopup();
         }
@@ -2921,41 +3312,44 @@ void SetupStyle() {
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = false;
     DWORD size = 0;
-    std::string segoe;
-    if (ReadText(L"C:\\Windows\\Fonts\\segoeui.ttf", segoe) && !segoe.empty()) {
-        static std::string keep;
-        keep = std::move(segoe);
-        g.font_text = io.Fonts->AddFontFromMemoryTTF(keep.data(), int(keep.size()), 16.0f, &cfg);
+    if (!g.font_text) {  // once: the window comes back here when its monitor's scale changes
+        // Text: the in-game menu's Barlow Condensed; Segoe UI, then DejaVu fill the glyphs it lacks.
+        const auto add = [&](const void* data, int bytes) {
+            ImFontConfig c = cfg;
+            c.MergeMode = g.font_text != nullptr;
+            ImFont* f = io.Fonts->AddFontFromMemoryTTF(const_cast<void*>(data), bytes, 18.0f, &c);
+            if (!g.font_text) g.font_text = f;
+        };
+        if (const void* medium = Resource(kFontMedium, size)) add(medium, int(size));
+        static std::string segoe, times;
+        if (ReadText(L"C:\\Windows\\Fonts\\segoeui.ttf", segoe) && !segoe.empty()) add(segoe.data(), int(segoe.size()));
+        if (const void* text = Resource(kFontText, size)) add(text, int(size));
+        if (ReadText(L"C:\\Windows\\Fonts\\timesbd.ttf", times) && !times.empty())
+            Look::serif = io.Fonts->AddFontFromMemoryTTF(times.data(), int(times.size()), 28.0f, &cfg);
+        if (const void* medium = Resource(kFontMedium, size))
+            g.font_medium = io.Fonts->AddFontFromMemoryTTF(const_cast<void*>(medium), int(size), 20.0f, &cfg);
+        if (const void* bold = Resource(kFontBold, size))
+            g.font_bold = io.Fonts->AddFontFromMemoryTTF(const_cast<void*>(bold), int(size), 28.0f, &cfg);
+        if (!g.font_text) g.font_text = io.Fonts->AddFontDefault();
+        if (!g.font_medium) g.font_medium = g.font_text;
+        if (!g.font_bold) g.font_bold = g.font_medium;
+        io.FontDefault = g.font_text;
     }
-    if (const void* text = Resource(kFontText, size)) {
-        ImFontConfig merge = cfg;
-        if (g.font_text) merge.MergeMode = true;  // DejaVu fills the glyphs Segoe UI lacks
-        ImFont* f = io.Fonts->AddFontFromMemoryTTF(const_cast<void*>(text), int(size), 16.0f, &merge);
-        if (!g.font_text) g.font_text = f;
-    }
-    if (const void* medium = Resource(kFontMedium, size))
-        g.font_medium = io.Fonts->AddFontFromMemoryTTF(const_cast<void*>(medium), int(size), 20.0f, &cfg);
-    if (const void* bold = Resource(kFontBold, size))
-        g.font_bold = io.Fonts->AddFontFromMemoryTTF(const_cast<void*>(bold), int(size), 28.0f, &cfg);
-    if (!g.font_text) g.font_text = io.Fonts->AddFontDefault();
-    if (!g.font_medium) g.font_medium = g.font_text;
-    if (!g.font_bold) g.font_bold = g.font_medium;
-    io.FontDefault = g.font_text;
 
     ImGuiStyle& st = ImGui::GetStyle();
     st = ImGuiStyle();
     ImGui::StyleColorsDark(&st);
-    st.FontSizeBase = 16.0f;
+    st.FontSizeBase = 18.0f;
     st.WindowRounding = 0;
-    st.ChildRounding = 6;
-    st.FrameRounding = 5;
-    st.PopupRounding = 6;
-    st.GrabRounding = 4;
-    st.ScrollbarRounding = 6;
-    st.FramePadding = ImVec2(10, 6);
+    st.ChildRounding = 0;
+    st.FrameRounding = 0;
+    st.PopupRounding = 0;
+    st.GrabRounding = 0;
+    st.ScrollbarRounding = 0;
+    st.FramePadding = ImVec2(12, 5);
     st.ItemSpacing = ImVec2(10, 8);
     st.CellPadding = ImVec2(6, 5);
-    st.ScrollbarSize = 12;
+    st.ScrollbarSize = 8;
     st.WindowBorderSize = 0;
     st.PopupBorderSize = 1;
     st.ChildBorderSize = 1;
@@ -2964,30 +3358,32 @@ void SetupStyle() {
     c[ImGuiCol_TextDisabled] = V(C(120, 110, 100));
     c[ImGuiCol_WindowBg] = V(kBg);
     c[ImGuiCol_ChildBg] = V(C(0, 0, 0, 0));
-    c[ImGuiCol_PopupBg] = V(C(30, 23, 20, 250));
-    c[ImGuiCol_Border] = V(kCardLine);
-    c[ImGuiCol_FrameBg] = V(C(44, 34, 29));
-    c[ImGuiCol_FrameBgHovered] = V(C(62, 47, 39));
-    c[ImGuiCol_FrameBgActive] = V(C(78, 58, 46));
-    c[ImGuiCol_Button] = V(C(52, 40, 34));
-    c[ImGuiCol_ButtonHovered] = V(C(78, 58, 46));
-    c[ImGuiCol_ButtonActive] = V(kCrimsonDark);
-    c[ImGuiCol_Header] = V(C(120, 28, 22, 160));
-    c[ImGuiCol_HeaderHovered] = V(C(150, 34, 26, 200));
+    c[ImGuiCol_PopupBg] = V(C(18, 15, 14, 250));
+    c[ImGuiCol_Border] = V(C(150, 92, 44));
+    c[ImGuiCol_PlotHistogram] = V(C(190, 100, 48));
+    c[ImGuiCol_FrameBg] = V(C(30, 26, 24, 240));
+    c[ImGuiCol_FrameBgHovered] = V(C(52, 42, 35, 240));
+    c[ImGuiCol_FrameBgActive] = V(C(64, 48, 38, 240));
+    c[ImGuiCol_Button] = V(Look::Cell);
+    c[ImGuiCol_ButtonHovered] = V(Look::CellHover);
+    c[ImGuiCol_ButtonActive] = V(kCrimson);
+    c[ImGuiCol_Header] = V(C(248, 168, 104));
+    c[ImGuiCol_HeaderHovered] = V(C(120, 74, 42));
     c[ImGuiCol_HeaderActive] = V(kCrimson);
     c[ImGuiCol_CheckMark] = V(kGold);
-    c[ImGuiCol_SliderGrab] = V(kGold);
-    c[ImGuiCol_SliderGrabActive] = V(C(240, 205, 120));
+    c[ImGuiCol_SliderGrab] = V(Look::HotLow);
+    c[ImGuiCol_SliderGrabActive] = V(Look::HotTop);
     c[ImGuiCol_Separator] = V(kCardLine);
-    c[ImGuiCol_ScrollbarBg] = V(C(0, 0, 0, 0));
-    c[ImGuiCol_ScrollbarGrab] = V(C(70, 56, 48));
-    c[ImGuiCol_ScrollbarGrabHovered] = V(C(96, 76, 64));
-    c[ImGuiCol_TableHeaderBg] = V(C(40, 31, 27));
+    c[ImGuiCol_ScrollbarBg] = V(C(30, 26, 24, 160));
+    c[ImGuiCol_ScrollbarGrab] = V(Look::HotLow);
+    c[ImGuiCol_ScrollbarGrabHovered] = V(Look::HotTop);
+    c[ImGuiCol_TableHeaderBg] = V(C(38, 34, 32));
     c[ImGuiCol_TableRowBg] = V(C(0, 0, 0, 0));
-    c[ImGuiCol_TableRowBgAlt] = V(C(255, 255, 255, 8));
+    c[ImGuiCol_TableRowBgAlt] = V(C(255, 255, 255, 7));
     c[ImGuiCol_TableBorderLight] = V(kCardLine);
     c[ImGuiCol_ModalWindowDimBg] = V(C(0, 0, 0, 150));
     c[ImGuiCol_NavCursor] = V(kGold);
+    c[ImGuiCol_ScrollbarGrabActive] = V(Look::HotTop);
     st.ScaleAllSizes(g.scale);
     st.FontScaleDpi = g.scale;
 }
@@ -3065,7 +3461,7 @@ bool CaptureInput(UINT msg, WPARAM wparam, LPARAM lparam) {
             return true;
         }
         const std::string name = ScanName(scan, extended);
-        if (name == "Insert" || name.empty()) return true;
+        if (name == "Insert" || name == "F10" || name.empty()) return true;
         BindCaptured(name);
         return true;
     }
@@ -3254,8 +3650,13 @@ int Screenshots(const fs::path& dir, int w, int h) {
     g_device->CreateTexture2D(&td, nullptr, &target);
     g_device->CreateRenderTargetView(target, nullptr, &rtv);
     int failures = 0;
-    for (int page = 0; page < PageCount; ++page) {
+    // The pages, then the two download dialogs over the Game folder page.
+    for (int shot = 0; shot < PageCount + 2; ++shot) {
+        const int page = shot < PageCount ? shot : int(PageFolder);
         g.page = page;
+        if (shot >= PageCount) ImGui::ClosePopupsOverWindow(nullptr, false);
+        g.dlss_dialog = shot == PageCount;
+        g.hd_dialog = shot == PageCount + 1;
         for (int frame = 0; frame < 6; ++frame) {
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
@@ -3269,7 +3670,8 @@ int Screenshots(const fs::path& dir, int w, int h) {
             g_context->ClearRenderTargetView(rtv, clear);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         }
-        const fs::path file = dir / Widen("launcher_" + std::to_string(page + 1) + "_" + kPageFiles[page] + ".png");
+        const fs::path file = dir / Widen("launcher_" + std::to_string(shot + 1) + "_" +
+                                      (shot < PageCount ? kPageFiles[page] : g.dlss_dialog ? "dlss_dialog" : "hd_dialog") + ".png");
         if (!SavePng(target, UINT(w), UINT(h), file)) ++failures;
     }
     rtv->Release();
@@ -3300,6 +3702,10 @@ int PlayHeadless(bool restarted, bool dry_run) {
 
 } // namespace
 
+#ifdef DW8_LOOK_TEST
+#include "dw8_launcher_clicktest.inc"
+#endif
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     ImGui_ImplWin32_EnableDpiAwareness();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -3328,6 +3734,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         }
     }
     LoadState();
+#ifdef DW8_LOOK_TEST
+    return ClickTest();
+#endif
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

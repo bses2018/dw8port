@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include "common/assert.h"
 #include "common/types.h"
 #include "shader_recompiler/params.h"
@@ -224,37 +225,47 @@ struct ComputeProgram {
     }
 };
 
-static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
+/// ucport: from dw8xl-pc-port c4b74c7 (FindBinaryInfo): nullptr when the memory holds no shader.
+static constexpr const BinaryInfo* FindBinaryInfo(const u32* code) {
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
     if (code[0] == token_mov_vcchi) {
         const auto* info = std::bit_cast<const BinaryInfo*>(code + (code[1] + 1) * 2);
         if (info->Valid()) {
-            return *info;
+            return info;
         }
     }
-    constexpr u32 signature_size = sizeof(BinaryInfo::signature_ref) / sizeof(u8);
     constexpr u32 search_limit = 0x4000;
     const u32* end = code + search_limit;
     for (const u32* it = code; it < end; ++it) {
         if (const BinaryInfo* info = std::bit_cast<const BinaryInfo*>(it); info->Valid()) {
-            return *info;
+            return info;
         }
     }
-    UNREACHABLE_MSG("Shader binary info not found.");
+    return nullptr;
+}
+
+static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
+    const BinaryInfo* info = FindBinaryInfo(code);
+    if (!info) {
+        UNREACHABLE_MSG("Shader binary info not found.");
+    }
+    return *info;
 }
 
 /// dw8port: the binary info read through the backing view of guest memory. Shader code is written
 /// by the CPU only, but it can share a page with data the GPU writes (a Dynasty Warriors 8 fire
 /// effect): reading it at the guest address downloaded the GPU's data at every draw (1,200
 /// readbacks a second, the frame rate halved). Falls back to the guest address when unmapped.
-inline BinaryInfo SearchBinaryInfoBacked(const u32* code) {
+/// ucport: nullopt when the memory holds no shader (dw8xl-pc-port c4b74c7, GitHub #33 there).
+inline std::optional<BinaryInfo> FindBinaryInfoBacked(const u32* code) {
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
     const auto read = [](const u32* at, void* data, u64 size) {
         return runtime_memory_read_backing(reinterpret_cast<uintptr_t>(at), data, size) != 0;
     };
     u32 head[2];
     if (!read(code, head, sizeof(head))) {
-        return SearchBinaryInfo(code);
+        const BinaryInfo* found = FindBinaryInfo(code);
+        return found ? std::optional<BinaryInfo>{*found} : std::nullopt;
     }
     BinaryInfo info;
     if (head[0] == token_mov_vcchi && read(code + (head[1] + 1) * 2, &info, sizeof(info)) &&
@@ -290,7 +301,16 @@ inline BinaryInfo SearchBinaryInfoBacked(const u32* code) {
             }
         }
     }
-    return SearchBinaryInfo(code);
+    const BinaryInfo* direct = FindBinaryInfo(code);
+    return direct ? std::optional<BinaryInfo>{*direct} : std::nullopt;
+}
+
+inline BinaryInfo SearchBinaryInfoBacked(const u32* code) {
+    const auto info = FindBinaryInfoBacked(code);
+    if (!info) {
+        UNREACHABLE_MSG("Shader binary info not found.");
+    }
+    return *info;
 }
 
 static constexpr Shader::ShaderParams GetParams(const auto& sh) {
@@ -300,6 +320,22 @@ static constexpr Shader::ShaderParams GetParams(const auto& sh) {
         .user_data = sh.user_data,
         .code = std::span{code, bininfo.length / sizeof(u32)},
         .hash = bininfo.shader_hash,
+    };
+}
+
+/// ucport: from dw8xl-pc-port c4b74c7: GetParams, or nullopt when the program address holds no
+/// shader at all (the game rewrites shaders in its pools); GetParams stops the game then. The
+/// draw paths use this with the shader memory guard on and skip that draw (vk_gpu_submit.h).
+static std::optional<Shader::ShaderParams> TryGetParams(const auto& sh) {
+    const auto* code = sh.template Address<u32*>();
+    const auto bininfo = code ? FindBinaryInfoBacked(code) : std::nullopt;
+    if (!bininfo) {
+        return std::nullopt;
+    }
+    return Shader::ShaderParams{
+        .user_data = sh.user_data,
+        .code = std::span{code, bininfo->length / sizeof(u32)},
+        .hash = bininfo->shader_hash,
     };
 }
 

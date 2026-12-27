@@ -67,4 +67,24 @@ void Semaphore::Wait(u64 tick) {
     Refresh();
 }
 
+bool Semaphore::WaitFor(u64 tick, u64 timeout_ns) {
+    if (IsFree(tick)) {
+        return true;
+    }
+    Refresh();
+    if (IsFree(tick)) {
+        return true;
+    }
+    const vk::SemaphoreWaitInfo wait_info = {
+        .semaphoreCount = 1,
+        .pSemaphores = &semaphore.get(),
+        .pValues = &tick,
+    };
+    if (instance.GetDevice().waitSemaphores(&wait_info, timeout_ns) != vk::Result::eSuccess) {
+        return false; // timeout (or a lost device: the caller gives up after its deadline)
+    }
+    Refresh();
+    return IsFree(tick);
+}
+
 } // namespace Vulkan

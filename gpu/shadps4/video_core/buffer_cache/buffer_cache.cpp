@@ -74,7 +74,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         direct_readback = direct && direct[0] == '1';
     }
     {
-        // dw8port (agents/fire_cost.md): UC_PINNED_POOL=1 pins the particle vertex pool
+        // dw8port: UC_PINNED_POOL=1 pins the particle vertex pool
         // (ServePinned); toggle PinnedVertexPool (bit 31) switches it off while the game runs.
         const char* pinned = std::getenv("UC_PINNED_POOL");
         pinned_pool_enabled = pinned && pinned[0] == '1';
@@ -83,7 +83,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         }
     }
     {
-        // dw8port (write window, agents/parallel_gpu.md): parsed here, not in the fault handler
+        // dw8port (write window): parsed here, not in the fault handler
         // (no printing or allocation on a faulting guest thread). UC_WRITE_WINDOW=<KiB> (4..4096,
         // rounded up to a power of two) forces the window on; unset or 0 keeps the Uncharted
         // behaviour (UC_FAULT_WINDOW, 256 KiB, active only with toggle bit 65536 clear).
@@ -764,14 +764,148 @@ void PrintBufferStats() {
 }
 } // namespace
 
+// dw8port (UC_SHARED_ORDER=3): GPU writes to shared memory, until the GPU has run them.
+void BufferCache::NotePendingSharedWrite(VAddr begin, VAddr end) {
+    // The command itself can land in the submission after the one open now.
+    const u64 tick = scheduler.CurrentTick() + 1;
+    for (auto& write : pending_shared_writes) {
+        if (write.begin == begin && write.end == end) {
+            write.tick = tick;
+            return;
+        }
+    }
+    if (pending_shared_writes.size() >= 256) {
+        std::erase_if(pending_shared_writes,
+                      [this](const auto& write) { return scheduler.IsFree(write.tick); });
+    }
+    pending_shared_writes.push_back({begin, end, tick});
+}
+
+bool BufferCache::SharedWritePending(VAddr begin, VAddr end) {
+    bool pending = false;
+    for (size_t i = 0; i < pending_shared_writes.size();) {
+        const auto& write = pending_shared_writes[i];
+        if (write.begin < end && begin < write.end) {
+            if (!scheduler.IsFree(write.tick)) {
+                pending = true;
+                break;
+            }
+            pending_shared_writes[i] = pending_shared_writes.back();
+            pending_shared_writes.pop_back();
+            continue;
+        }
+        ++i;
+    }
+    return pending;
+}
+
+bool BufferCache::GuestIsCurrent(VAddr device_addr, u64 size) {
+    return !memory_tracker->IsRegionGpuModified(device_addr, size) &&
+           !SharedWritePending(device_addr, device_addr + size);
+}
+
+// A private copy of shared memory for a draw after the scene, taken as for memory that is not
+// shared. Nothing when a GPU write to the range may still have to run (guest memory does not
+// hold it yet), when an image owns the range, or when it is too large.
+std::optional<std::pair<const Buffer*, u64>> BufferCache::LateSharedCopy(VAddr device_addr,
+                                                                         u32 size,
+                                                                         bool is_texel_buffer) {
+    if (!UcSharedOrder::LateCopies()) {
+        return std::nullopt;
+    }
+    const bool tracked = memory_tracker->IsRegionGpuModified(device_addr, size);
+    const bool image = is_texel_buffer && SharedRangeIsImage(device_addr, size);
+    if (tracked || image || SharedWritePending(device_addr, device_addr + size)) {
+        (tracked ? UcSharedOrder::late_tracked
+         : image ? UcSharedOrder::late_image
+                 : UcSharedOrder::late_pending)
+            .fetch_add(1, std::memory_order_relaxed);
+        return std::nullopt;
+    }
+    const bool large = size > STREAM_THRESHOLD;
+    if (large) {
+        const u64 tick = scheduler.CurrentTick();
+        if (late_copy_tick != tick) {
+            late_copy_tick = tick;
+            late_copy_bytes = 0;
+            late_copies.clear();
+        }
+        // Within one submission only: the stream buffer keeps a copy for the submission that
+        // was open when it was made.
+        if (late_epoch != 0) {
+            for (const auto& copy : late_copies) {
+                if (copy.address == device_addr && copy.size == size && copy.epoch == late_epoch) {
+                    return std::pair<const Buffer*, u64>{&stream_buffer, copy.offset};
+                }
+            }
+        }
+        if (late_epoch == 0 || size > LATE_COPY_MAX ||
+            late_copy_bytes + size > LATE_COPY_BUDGET) {
+            UcSharedOrder::late_big.fetch_add(1, std::memory_order_relaxed);
+            return std::nullopt;
+        }
+    }
+    u64 offset = 0;
+    std::optional<u64> reserved;
+    if (!stream_buffer.mapped_data.empty() && !UcToggle::Disabled(UcToggle::DeferredStreamCopies)) {
+        reserved = stream_buffer.Reserve(size, instance.UniformMinAlignment());
+    }
+    if (reserved) {
+        offset = *reserved;
+        SmallGuestCopy({
+            .run = &RunGuestCopy,
+            .context = this,
+            .source = device_addr,
+            .destination = reinterpret_cast<u64>(stream_buffer.mapped_data.data() + offset),
+            .size = size,
+            .extra = reinterpret_cast<u64>(static_cast<Buffer*>(&stream_buffer)),
+        });
+    } else {
+        const auto [data, mapped] = stream_buffer.Map(size, instance.UniformMinAlignment());
+        memory->CopySparseMemory(device_addr, data, size);
+        stream_buffer.Commit();
+        offset = mapped;
+    }
+    // Making room can submit (a full stream buffer): then the copy belongs to the new submission.
+    if (large && scheduler.CurrentTick() == late_copy_tick) {
+        late_copy_bytes += size;
+        late_copies.push_back({device_addr, size, offset, late_epoch, late_copy_tick});
+    }
+    return std::pair<const Buffer*, u64>{&stream_buffer, offset};
+}
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
                                                         VAddr sync_addr, u64 sync_size) {
     // ucport (UC_SHARED_BUFFERS): a binding inside a shared region is that region's imported
     // guest memory: no upload, tracking or stream copy.
+    // dw8port (UC_SHARED_ORDER=3): after the scene was submitted, read-only ranges are copied
+    // instead (UcSharedOrder::scene_submitted), so that a fence does not wait for these draws.
+    if (UcSharedOrder::scene_submitted && has_shared.load(std::memory_order_relaxed) &&
+        InsideSharedSlow(device_addr, size)) {
+        if (is_written) {
+            UcSharedOrder::late_written.fetch_add(1, std::memory_order_relaxed);
+        } else if (const auto copy = LateSharedCopy(device_addr, size, is_texel_buffer)) {
+            UcSharedOrder::late_copied.fetch_add(1, std::memory_order_relaxed);
+            return *copy;
+        }
+    }
     if (has_shared.load(std::memory_order_relaxed)) {
         if (const auto shared = SharedBinding(device_addr, size, is_written)) {
+            if (UcSharedOrder::scene_submitted) {
+                UcSharedOrder::late_shared.fetch_add(1, std::memory_order_relaxed);
+                if (size > UcSharedOrder::late_shared_max.load(std::memory_order_relaxed)) {
+                    UcSharedOrder::late_shared_max.store(size, std::memory_order_relaxed);
+                }
+            }
             if (!is_texel_buffer || is_written || !SharedRangeIsImage(device_addr, size)) {
+                if (shared_check_on) [[unlikely]] { // dw8port (UC_SHARED_CHECK)
+                    if (is_written) {
+                        SharedCheckGpuWrite(device_addr, size);
+                    } else {
+                        SharedCheckSample(device_addr, size, sync_addr, sync_size);
+                    }
+                }
                 return *shared;
             }
             // The range is an image's memory, which this binding reads from the image (below):
@@ -819,7 +953,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const u64 uploaded_before = UcStats::buffer_upload_bytes.load(std::memory_order_relaxed);
     const bool narrowed = sync_size != 0 && !is_written && sync_addr >= device_addr &&
                           sync_addr + sync_size <= device_addr + size;
-    // dw8port (PinnedVertexPool, UC_PINNED_POOL=1, agents/fire_cost.md): the particle vertex
+    // dw8port (PinnedVertexPool, UC_PINNED_POOL=1): the particle vertex
     // pool's pages stay writable and CPU modified; a draw's vertices come from a stream copy.
     if (pinned_pool_enabled && !is_written && !is_texel_buffer) {
         std::pair<const Buffer*, u64> served;
@@ -1294,7 +1428,7 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     return true;
 }
 
-// dw8port (PinnedVertexPool, agents/fire_cost.md): Dynasty Warriors 8's particle system rewrites
+// dw8port (PinnedVertexPool): Dynasty Warriors 8's particle system rewrites
 // a 2.6 MB vertex ring every frame and binds it for each of its ~1,500 draws: mostly whole from the
 // ring base, otherwise from the batch's first vertex to the ring's end (282 distinct base/size
 // pairs sampled); the page tracking cost the writer a protection fault per 4 KiB page per frame

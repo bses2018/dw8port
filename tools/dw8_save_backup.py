@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Save backups of the port (work/agents/extras.md): list, make, restore.
+"""Save backups of the port: list, make, restore.
 
     python tools/dw8_save_backup.py list    [--user work/user]
     python tools/dw8_save_backup.py backup  [--user work/user]          a backup now

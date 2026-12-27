@@ -177,6 +177,10 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     if (info.sw_stage == SwStage::Fragment && profile.needs_integer_interpolation_fix) {
         Shader::Optimization::InterpolatedIntegerPass(program);
     }
+    // ucport: from dw8xl-pc-port daa76bf (#19), off unless UC_FRAGCOORD_DITHER=1.
+    if (info.sw_stage == SwStage::Fragment && profile.fragcoord_dither_raw) {
+        Shader::Optimization::FragCoordDitherPass(program);
+    }
     Shader::Optimization::CollectShaderInfoPass(program, profile);
     Shader::IR::DumpProgram(program, info);
 

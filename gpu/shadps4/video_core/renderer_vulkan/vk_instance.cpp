@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#include <cstdio>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -11,9 +12,12 @@
 #include "common/types.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "ucport_host.h"
+#include "ucport_hdr.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_memory_report.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #include <vk_mem_alloc.h>
@@ -304,6 +308,16 @@ bool Instance::CreateDevice() {
     vertex_input_dynamic_state =
         vertex_input_wanted && add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     list_restart = add_extension(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
+    // dw8port: HDR output (ucport_hdr.h): mastering metadata for the HDR10 swapchain. Asked
+    // for only with the HDR setting on.
+    hdr_metadata = UcHdr::Wanted() && add_extension(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    // ucport: UC_NO_EXCLUSIVE_FULLSCREEN (from dw8xl-pc-port de41c12); nullptr when unset.
+    if (const char* fse = FullScreenExclusiveExtension()) {
+        full_screen_exclusive = add_extension(fse);
+        std::printf("GPU: UC_NO_EXCLUSIVE_FULLSCREEN: %s\n",
+                    full_screen_exclusive ? "swapchains refuse exclusive fullscreen"
+                                          : "VK_EXT_full_screen_exclusive not available");
+    }
     if (list_restart) {
         list_restart_features =
             feature_chain.get<vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>();
@@ -360,6 +374,8 @@ bool Instance::CreateDevice() {
     }
     image_view_min_lod = add_extension(VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    const bool memory_report =
+        MemoryReport::Detailed() && add_extension(VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME);
     // ucport: from dw8xl-pc-port f4dfa33. Guest memory the CPU and GPU both write every frame is
     // imported for the GPU (BufferCache shared regions), as the PS4's unified memory. Enabled
     // by default (mode 2); UC_SHARED_BUFFERS=0 creates the device exactly as
@@ -418,9 +434,37 @@ bool Instance::CreateDevice() {
 
     // ucport: a second queue of the family (when it has one) copies GPU data the guest reads
     // back once its writes are done, without waiting behind the graphics queue's later work.
-    static constexpr std::array queue_priorities = {1.0f, 1.0f};
+    // ucport: UC_PRESENT_QUEUE=1 (from dw8xl-pc-port 247cfb5 / de32d35): presents get a third
+    // queue of the family when it has one (NVIDIA 16; AMD and Intel often 1), so a present that
+    // blocks (up to 50 ms seen there) does not hold the game's submissions. Every queue of a
+    // family has the same capabilities, and this family is the one the swapchain presents on, so
+    // the swapchain images need no ownership transfer. Not while RivaTuner Statistics Server
+    // runs (its overlay showed on only some frames) or ReShade's layer is loaded (it crashed on
+    // the first present to another queue). Unset: two queues as before.
+    static constexpr std::array queue_priorities = {1.0f, 1.0f, 1.0f};
+    constexpr u32 present_queue_index = 2;
+    const u32 family_queues = family_properties[queue_family_index].queueCount;
+    bool separate_present_queue = false;
+    if (UcHost::PresentQueueWanted()) {
+        const char* why = nullptr;
+        if (family_queues <= present_queue_index) {
+            why = "the graphics family has fewer than 3 queues";
+        } else if (UcHost::RtssRunning()) {
+            why = "RivaTuner Statistics Server is running (its overlay)";
+        } else if (UcHost::ReshadeLoaded()) {
+            why = "ReShade is loaded (its Vulkan layer)";
+        }
+        separate_present_queue = why == nullptr;
+        if (separate_present_queue) {
+            std::printf("GPU: UC_PRESENT_QUEUE: presents on a separate queue (family %u, index %u "
+                        "of %u)\n",
+                        queue_family_index, present_queue_index, family_queues);
+        } else {
+            std::printf("GPU: UC_PRESENT_QUEUE: presents stay on the graphics queue: %s\n", why);
+        }
+    }
     const u32 queue_count =
-        std::min<u32>(u32(queue_priorities.size()), family_properties[queue_family_index].queueCount);
+        std::min<u32>(separate_present_queue ? 3u : 2u, family_queues);
     readback_queue_available = queue_count >= 2;
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
@@ -654,6 +698,17 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE>();
     }
 
+    // dw8port: UC_MEMORY_REPORT=1 (vk_memory_report.h).
+    vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT report_features{.deviceMemoryReport = true};
+    vk::DeviceDeviceMemoryReportCreateInfoEXT report_info{};
+    if (memory_report) {
+        report_info.pfnUserCallback =
+            reinterpret_cast<decltype(report_info.pfnUserCallback)>(&MemoryReport::OnMemory);
+        report_features.pNext = &report_info;
+        report_info.pNext = device_chain.get().pNext;
+        device_chain.get().pNext = &report_features;
+        std::puts("Graphics memory report: every allocation is counted (UC_MEMORY_REPORT=1)");
+    }
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {
         LOG_CRITICAL(Render_Vulkan, "Failed to create device: {}", vk::to_string(device_result));
@@ -667,7 +722,8 @@ bool Instance::CreateDevice() {
     }
 
     graphics_queue = device->getQueue(queue_family_index, 0);
-    present_queue = device->getQueue(queue_family_index, 0);
+    present_queue =
+        device->getQueue(queue_family_index, separate_present_queue ? present_queue_index : 0);
     if (readback_queue_available) {
         readback_queue = device->getQueue(queue_family_index, 1);
     }

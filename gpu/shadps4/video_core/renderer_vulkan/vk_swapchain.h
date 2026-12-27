@@ -111,6 +111,12 @@ private:
     /// Creates the image acquired and present ready semaphores
     void RefreshSemaphores();
 
+    /// ucport: acquires an image with a zero timeout right after a present (UC_ACQUIRE_EARLY).
+    void TryAcquireEarly();
+
+    /// ucport: waits until an early acquire left pending has signaled its fence.
+    void SettleEarlyAcquire();
+
 private:
     const Instance& instance;
     const Frontend::WindowSDL& window;
@@ -126,12 +132,19 @@ private:
     std::vector<vk::ImageView> images_view;
     std::vector<vk::Semaphore> image_acquired;
     std::vector<vk::Semaphore> present_ready;
+    /// ucport: signaled with image_acquired when UcHost::AcquireFence() (else empty).
+    std::vector<vk::Fence> image_acquired_fences;
     u32 width = 0;
     u32 height = 0;
     u32 image_count = 0;
     u32 image_index = 0;
     u32 frame_index = 0;
     bool needs_recreation = true;
+    /// ucport (UC_ACQUIRE_EARLY): an image was already acquired after the last present:
+    /// image_index, the fence and the semaphore of frame_index belong to it, early_result is
+    /// what the acquire returned.
+    bool acquired_early = false;
+    vk::Result early_result = vk::Result::eSuccess;
     bool needs_hdr = false;    // The game requested HDR swapchain
     bool supports_hdr = false; // SC supports HDR output
 };

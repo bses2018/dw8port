@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
+#include <utility>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "ucport_host.h"
+#include "ucport_hdr.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
 namespace Vulkan {
@@ -51,7 +56,17 @@ void Swapchain::Create(u32 width_, u32 height_) {
     const vk::SharingMode sharing_mode =
         exclusive ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent;
     const auto format = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    // ucport: UC_NO_EXCLUSIVE_FULLSCREEN (from dw8xl-pc-port de41c12). Our Fullscreen is a
+    // borderless window, never exclusive, so every swapchain refuses it.
+    const bool exclusive_off = instance.IsFullScreenExclusiveSupported();
+    if (exclusive_off) {
+        static bool logged = false;
+        if (!std::exchange(logged, true)) {
+            std::printf("Swapchain: exclusive fullscreen refused (VK_EXT_full_screen_exclusive)\n");
+        }
+    }
     const vk::SwapchainCreateInfoKHR swapchain_info = {
+        .pNext = exclusive_off ? FullScreenExclusiveOff() : nullptr,
         .surface = surface,
         .minImageCount = image_count,
         .imageFormat = format.format,
@@ -74,6 +89,23 @@ void Swapchain::Create(u32 width_, u32 height_) {
     ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
                vk::to_string(swapchain_result));
     swapchain = chain;
+
+    // dw8port: HDR10 mastering metadata (what the picture was made for: BT.2020, D65, the peak
+    // the highlights are rolled off to).
+    if (UcHdr::Active() && needs_hdr && instance.IsHdrMetadataSupported()) {
+        const float peak = UcHdr::Current().peak;
+        const vk::HdrMetadataEXT metadata = {
+            .displayPrimaryRed = {0.708f, 0.292f},
+            .displayPrimaryGreen = {0.170f, 0.797f},
+            .displayPrimaryBlue = {0.131f, 0.046f},
+            .whitePoint = {0.3127f, 0.3290f},
+            .maxLuminance = peak,
+            .minLuminance = 0.0f,
+            .maxContentLightLevel = peak,
+            .maxFrameAverageLightLevel = std::min(peak, 400.0f),
+        };
+        instance.GetDevice().setHdrMetadataEXT(swapchain, metadata);
+    }
 
     SetupImages();
     RefreshSemaphores();
@@ -104,9 +136,31 @@ void Swapchain::SetHDR(bool hdr) {
 
 bool Swapchain::AcquireNextImage() {
     vk::Device device = instance.GetDevice();
-    vk::Result result =
-        device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                   image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    // ucport (UC_ACQUIRE_FENCE / UC_ACQUIRE_EARLY, from dw8xl-pc-port 071f76a / de41c12): the
+    // present thread waits on the CPU (a fence signaled with image_acquired) until the acquired
+    // image is really free, before the blit that waits for image_acquired is submitted. The blit
+    // goes to the graphics queue, so a blit stuck waiting for the display (a driver that signals
+    // the semaphore only at the next refresh with V-Sync) held back the game's next GPU work
+    // too; there, frame times were rounded up to whole refreshes. To keep the CPU wait short,
+    // the image is usually acquired already right after the previous present (TryAcquireEarly).
+    const vk::Fence fence =
+        image_acquired_fences.empty() ? vk::Fence{} : image_acquired_fences[frame_index];
+    vk::Result result;
+    if (acquired_early) {
+        acquired_early = false;
+        result = early_result;
+    } else {
+        result = device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
+                                            image_acquired[frame_index], fence, &image_index);
+    }
+    if (fence && (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR)) {
+        const auto wait_result = device.waitForFences(fence, true, std::numeric_limits<u64>::max());
+        if (wait_result != vk::Result::eSuccess) {
+            LOG_WARNING(Render_Vulkan, "Failed to wait for an acquired swapchain image: {}",
+                        vk::to_string(wait_result));
+        }
+        (void)device.resetFences(fence);
+    }
 
     switch (result) {
     case vk::Result::eSuccess:
@@ -145,8 +199,50 @@ bool Swapchain::Present() {
     }
 
     frame_index = (frame_index + 1) % image_count;
+    TryAcquireEarly();
 
     return !needs_recreation;
+}
+
+void Swapchain::TryAcquireEarly() {
+    // ucport (UC_ACQUIRE_EARLY, from dw8xl-pc-port de41c12): ask for the next image now, without
+    // waiting: the display usually has one free right after a present (always without V-Sync),
+    // and by the time the next frame needs it the fence has long signaled, so AcquireNextImage
+    // does not wait. If none is free yet, the next frame acquires as before.
+    if (needs_recreation || !UcHost::AcquireEarly() || image_acquired_fences.empty()) {
+        return;
+    }
+    u32 index = 0;
+    const vk::Result result = instance.GetDevice().acquireNextImageKHR(
+        swapchain, 0, image_acquired[frame_index], image_acquired_fences[frame_index], &index);
+    switch (result) {
+    case vk::Result::eSuccess:
+    case vk::Result::eSuboptimalKHR:
+        image_index = index;
+        early_result = result;
+        acquired_early = true;
+        break;
+    case vk::Result::eNotReady:
+    case vk::Result::eTimeout:
+        break;
+    default:
+        needs_recreation = true;
+        break;
+    }
+}
+
+void Swapchain::SettleEarlyAcquire() {
+    // The image acquired early was never used: its fence must signal before the fence, the
+    // semaphore and the swapchain go away.
+    if (!acquired_early) {
+        return;
+    }
+    acquired_early = false;
+    if (!image_acquired_fences.empty()) {
+        const vk::Device device = instance.GetDevice();
+        (void)device.waitForFences(image_acquired_fences[frame_index], true, 1'000'000'000);
+        (void)device.resetFences(image_acquired_fences[frame_index]);
+    }
 }
 
 void Swapchain::FindPresentFormat() {
@@ -162,6 +258,13 @@ void Swapchain::FindPresentFormat() {
         std::find_if(formats.begin(), formats.end(), [](const vk::SurfaceFormatKHR& format) {
             return format == SURFACE_FORMAT_HDR;
         }) != formats.end();
+    // dw8port: the port's own HDR output (ucport_hdr.h). Decided here, once: with the setting
+    // on, the HDR10 format offered and Windows HDR on, every swapchain of this session is the
+    // HDR10 one (the presenter then ignores the guest's own SetHDR).
+    if (UcHdr::Wanted()) {
+        UcHdr::Configure(window.GetWindowInfo().render_surface, supports_hdr);
+        needs_hdr = UcHdr::Active();
+    }
     // Also make sure that user allowed us to use HDR
     supports_hdr &= EmulatorSettings.IsHdrAllowed();
 
@@ -177,6 +280,12 @@ void Swapchain::FindPresentFormat() {
     for (const vk::SurfaceFormatKHR& sformat : formats) {
         vk::Format format = sformat.format;
         if (format != vk::Format::eR8G8B8A8Unorm && format != vk::Format::eB8G8R8A8Unorm) {
+            continue;
+        }
+        // dw8port: with VK_EXT_swapchain_colorspace enabled (HDR setting on) the list has other
+        // colour spaces too; the SDR format (the fallback, and what the overlay is drawn in)
+        // stays the sRGB one.
+        if (UcHdr::Wanted() && sformat.colorSpace != vk::ColorSpaceKHR::eSrgbNonlinear) {
             continue;
         }
 
@@ -260,6 +369,7 @@ void Swapchain::Destroy() {
         LOG_WARNING(Render_Vulkan, "Failed to wait for device to become idle: {}",
                     vk::to_string(wait_result));
     }
+    SettleEarlyAcquire();
 
     for (auto& image_view : images_view) {
         device.destroyImageView(image_view);
@@ -276,9 +386,13 @@ void Swapchain::Destroy() {
     for (const auto& sem : present_ready) {
         device.destroySemaphore(sem);
     }
+    for (const auto& fence : image_acquired_fences) {
+        device.destroyFence(fence);
+    }
 
     image_acquired.clear();
     present_ready.clear();
+    image_acquired_fences.clear();
 }
 
 void Swapchain::RefreshSemaphores() {
@@ -298,6 +412,16 @@ void Swapchain::RefreshSemaphores() {
         ASSERT_MSG(semaphore_result == vk::Result::eSuccess,
                    "Failed to create present ready semaphore: {}", vk::to_string(semaphore_result));
         semaphore = sem;
+    }
+
+    if (UcHost::AcquireFence()) {
+        image_acquired_fences.resize(image_count);
+        for (vk::Fence& fence : image_acquired_fences) {
+            auto [fence_result, created] = device.createFence({});
+            ASSERT_MSG(fence_result == vk::Result::eSuccess,
+                       "Failed to create image acquired fence: {}", vk::to_string(fence_result));
+            fence = created;
+        }
     }
 
     for (u32 i = 0; i < image_count; ++i) {

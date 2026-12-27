@@ -30,6 +30,7 @@ class MemoryManager;
 namespace Vulkan {
 
 class GraphicsPipeline;
+class HdrLayer;
 class Runtime;
 
 class Rasterizer {
@@ -48,6 +49,11 @@ public:
 
     [[nodiscard]] TemporalUpscaler& GetUpscaler() noexcept {
         return *upscaler;
+    }
+
+    /// dw8port: HDR output's highlight layer; null unless HDR output is in use (vk_hdr.h).
+    [[nodiscard]] HdrLayer* GetHdrLayer() noexcept {
+        return hdr_layer.get();
     }
 
     [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
@@ -101,6 +107,11 @@ public:
     /// thread while the draw pipeline is in use (PipelinedTasks), else here after a drain.
     using OrderedTask = void (*)(Rasterizer& rasterizer, const u8* data);
     /// Returns true when the task was handed to the recording thread (not run yet).
+    /// dw8port (UC_SHARED_ORDER=3), stage A: a packet that may order guest memory writes against
+    /// the draws around it (waits, fences, writes).
+    void NoteStreamSync() noexcept {
+        ++stream_epoch;
+    }
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
                     u64 toggle = UcToggle::PipelinedTasks);
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
@@ -128,6 +139,24 @@ public:
     /// Runs `signal` after the guest memory copies issued so far, without waiting here.
     void SignalAfterHostCopies(std::function<void()> signal) {
         scheduler.SignalAfterHostCopies(std::move(signal));
+    }
+    /// dw8port (UC_SHARED_ORDER, vk_fence_hold.h): the thread that records announces a guest
+    /// fence in stream order; its signal is then delivered to FenceHold() from any thread.
+    [[nodiscard]] FenceToken AnnounceFence() {
+        return scheduler.AnnounceFence(buffer_cache.SharedFenceTick());
+    }
+    [[nodiscard]] std::shared_ptr<Scheduler::FenceHold> FenceHold() const {
+        return scheduler.GetFenceHold();
+    }
+    /// The thread that records: every announced fence is written before it returns (bounded).
+    void DrainHeldFences() {
+        scheduler.DrainHeldFences();
+    }
+    /// GPU command thread: submits the recorded work if a held fence waits for it.
+    void FlushHeldFences();
+    /// The value a held fence will write at `address` (the command processor's WaitRegMem).
+    [[nodiscard]] bool HeldFenceValue(VAddr address, u32& value) const {
+        return scheduler.GetFenceHold()->Value(address, value);
     }
     /// The GPU command thread or the draw recording thread (fault handling runs inline there).
     bool IsGpuSideThread() const;
@@ -231,6 +260,11 @@ private:
         u32 stride;
         u32 max_count;
     };
+    /// dw8port: true for a stream-out filled-size job that would change nothing (nothing was
+    /// streamed out and the vertex count it writes is 0 already). The indirect draw of no
+    /// vertices that follows it is then left out too. UC_SKIP_EMPTY_STREAMOUT=0: off.
+    bool SkipEmptyStreamOut(const Shader::Info& cs);
+    VAddr empty_draw_args = 0; ///< arguments of that draw, until the next draw or dispatch
     /// Everything of an indirect draw after the pipeline selection (GPU thread or stage B).
     void DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_indexed,
                             const IndirectDraw& indirect);
@@ -348,6 +382,16 @@ private:
     std::unique_ptr<CameraMotion> camera_motion; // ucport: motion vectors (docs/upscaler.md)
     std::unique_ptr<SceneTargets> scene_targets;
     bool scene_started = false;
+    /// dw8port: the frame's scene is over (first draw to a display buffer after it): menus and
+    /// events without the upscaler's trigger pass draw everything after at the native size.
+    bool scene_ended = false;
+    /// dw8port: whether this draw's targets allow the reduced size (a target it also samples is
+    /// BeginRenderingFull's question), decided before its textures are bound.
+    [[nodiscard]] bool TargetsReducible(const GraphicsPipeline* pipeline);
+    bool targets_reducible = false;
+    /// dw8port: colour targets this draw samples through their proxy (SceneTargets::FeedbackSample)
+    /// and through the native image.
+    boost::container::static_vector<VideoCore::ImageId, 8> proxy_feedback, native_feedback;
     std::unique_ptr<ObjectMotion> object_motion;
     bool motion_draw = false;
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
@@ -359,6 +403,9 @@ private:
     /// dw8port: terrain textures to save as dumps before the next draw (UC_TERRAIN_LOG).
     std::vector<std::pair<VideoCore::ImageId, u64>> terrain_dumps;
     std::unique_ptr<TemporalUpscaler> upscaler; // ucport: FSR (docs/upscaler.md)
+    std::unique_ptr<HdrLayer> hdr_layer;        // dw8port: HDR output (vk_hdr.h), else null
+    /// After the game's composite / tone map draw was recorded (vk_rasterizer_hdr.cpp).
+    void HdrComposite(const GraphicsPipeline* pipeline, const AmdGpu::Regs& regs);
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images
     const bool host_markers_enabled;
@@ -455,6 +502,7 @@ private:
         VertexInputs<vk::DeviceSize> host_strides;
         u32 num_buffers = 0;
     } vertex_binds;
+    u64 stream_epoch = 1; ///< dw8port: see NoteStreamSync()
     struct IndexBind {
         vk::Buffer handle;
         u64 offset;
@@ -462,6 +510,8 @@ private:
     } index_bind{};
     /// The direct draw whose vertex/index buffers BindResources may resolve early.
     std::optional<std::pair<u32, u32>> DrawVertexRange(const GraphicsPipeline* pipeline);
+    /// dw8port (frame generation): a draw of the HUD: its names over the enemies (ui_labels.h).
+    void CaptureLabels(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset);
     struct DrawInputs {
         const GraphicsPipeline* pipeline;
         const PreparedDraw* prepared;

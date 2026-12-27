@@ -12,6 +12,9 @@ layout(binding = 5, rgba32f) uniform writeonly image2D next_history;
 layout(binding = 6, rgba16f) uniform writeonly image2D diagnostic_img;
 // dw8port: strand hair mask (camera_motion.comp): the history weight is scaled by 1 - mask.
 layout(binding = 7) uniform sampler2D hair_tex;
+// dw8port: effects mask (upscale_reactive.comp; variant bit 256): where the game's transparent
+// effects (weapon trails, sparks, fire) changed the picture. They have no depth and no motion.
+layout(binding = 8) uniform sampler2D effect_tex;
 layout(push_constant) uniform Params {
     vec2 jitter;
     uint reset_history;
@@ -83,6 +86,11 @@ void main() {
     // changes with the jitter; the history accumulates them), no bilinear resampling of the
     // scene. Variant 64: Catmull-Rom history (below).
     const bool sharp_current = (variant & 32u) != 0u;
+    // dw8port variant 128, the default ("less smear"): the motion
+    // vectors only know the camera, so on a moving character the history is another part of the
+    // character, or what stood there before. History outside the neighbourhood is rejected, not only
+    // clamped; the box is 1.25 sigma; nearer history of a still pixel is not kept.
+    const bool less_smear = (variant & 128u) != 0u;
     vec2 current_pos = vec2(p) + jitter;
     ivec2 color_source = sharp_current ? p : clamp(ivec2(floor(current_pos + 0.5)), ivec2(0), size - 1);
     ivec2 source = color_source;
@@ -90,6 +98,7 @@ void main() {
     // optional techniques below its tonemapped YCoCg box, moments and a jitter-aware 3x3
     // reconstruction (a Blackman-Harris fit, as in UE4).
     vec3 rgb_lo = vec3(1e9), rgb_hi = vec3(-1e9);
+    vec3 rgb_sum = vec3(0.0), rgb_sum2 = vec3(0.0);
     vec3 filtered = vec3(0.0), moment1 = vec3(0.0), moment2 = vec3(0.0);
     vec3 lo = vec3(1e9), hi = vec3(-1e9);
     float filter_weight = 0.0;
@@ -100,6 +109,8 @@ void main() {
             if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
             rgb_lo = min(rgb_lo, c);
             rgb_hi = max(rgb_hi, c);
+            rgb_sum += c;
+            rgb_sum2 += c * c;
             vec2 d = vec2(color_source + ivec2(x,y)) - current_pos;
             float w = exp(-2.29 * dot(d, d));
             vec3 t = tonemap(c);
@@ -136,7 +147,15 @@ void main() {
                           depthSlope(depth,source,ivec2(0,1),size));
         depth = clamp(depth + dot(current_pos-vec2(source),slope),0.0,1.0-1e-7);
     }
-    vec3 result = current;
+    // dw8port: what stands in for rejected history: the jitter-aware 3x3 reconstruction of this
+    // frame. Its raw sample alone looks pixelated (seen in play on weapon effects, 2026-12-24).
+    vec3 soft_current = untonemap(filtered / filter_weight);
+    float effect = 0.0;
+    if ((variant & 256u) != 0u)
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x)
+                effect = max(effect, texelFetch(effect_tex, clamp(p + ivec2(x, y), ivec2(0), size - 1), 0).r);
+    vec3 result = less_smear ? soft_current : current;
     float history_weight = 0.0;
     vec3 diagnostic_history = current;
     vec3 diagnostic_sample = current;
@@ -177,7 +196,7 @@ void main() {
                     // otherwise blinks with the jitter sequence (static-camera flicker p99.9
                     // -45%, 2026-10-03). An object that moved away is bounded by the colour clip
                     // below, as in TAA without depth rejection. Variant bit 16: the old rule.
-                    if (!same_surface && (variant & 16u) == 0u && length(motion) < 1.0 &&
+                    if (!same_surface && (variant & 16u) == 0u && !less_smear && length(motion) < 1.0 &&
                         tap.a < expected_depth && expected_depth < 1.0)
                         same_surface = true;
                     if (same_surface && !any(isnan(tap)) && !any(isinf(tap))) {
@@ -230,12 +249,27 @@ void main() {
                     }
                     clipped = untonemap(fromYCoCg(clipToBox(toYCoCg(tonemap(diagnostic_sample)),
                                                             vec3(0.0), box_lo, box_hi)));
+                } else if (less_smear) {
+                    vec3 mean = rgb_sum / 9.0;
+                    vec3 sigma = sqrt(max(rgb_sum2 / 9.0 - mean * mean, vec3(0.0)));
+                    clipped = clamp(diagnostic_sample, max(rgb_lo, mean - 1.25 * sigma),
+                                    min(rgb_hi, mean + 1.25 * sigma));
                 } else {
                     clipped = clamp(diagnostic_sample, rgb_lo, rgb_hi);
                 }
                 diagnostic_history = clipped;
                 // Reliable history suppresses subpixel shimmer even on distant geometry.
-                float weight = mix(0.98, 0.85, moving) * coverage;
+                float weight = mix(less_smear ? 0.95 : 0.98, 0.85, moving) * coverage;
+                float keep = 1.0 - effect;
+                if (less_smear) {
+                    // How far the history lay outside the box, in box sizes (plus a little of the
+                    // brightness, so noise in flat areas does not count).
+                    vec3 off = abs(diagnostic_sample - clipped), box = rgb_hi - rgb_lo;
+                    float extent = max(box.r, max(box.g, box.b)) +
+                                   0.04 * max(rgb_hi.r, max(rgb_hi.g, rgb_hi.b)) + 1e-5;
+                    keep *= exp(-8.0 * max(off.r, max(off.g, off.b)) / extent);
+                }
+                weight *= keep;
                 // dw8port: strand hair (no motion vectors, mask from camera_motion.comp,
                 // dilated by a pixel): less history there, so it does not smear.
                 float hair = 0.0;
@@ -248,7 +282,7 @@ void main() {
                 // Tonemapped blending: a few very bright HDR samples otherwise dominate.
                 result = (variant & 1u) != 0u
                              ? untonemap(mix(tonemap(current), tonemap(clipped), weight))
-                             : mix(current, clipped, weight);
+                             : mix(less_smear ? mix(soft_current, current, keep) : current, clipped, weight);
             }
         }
     }

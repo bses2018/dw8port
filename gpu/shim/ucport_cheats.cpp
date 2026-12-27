@@ -20,6 +20,8 @@
 // Hook data (tools/dw8_patches.py CHEAT_DATA): the layout below.
 #include "ucport_cheats.h"
 
+#include <cstdlib>
+#include <cstdio>
 #include <algorithm>
 #include <iterator>
 #include <cstdint>
@@ -156,7 +158,7 @@ bool InBattle() {
 // group record +0x6c: 0x1000 red aura, 0x800 blue aura. Group = [officer object +0x44], officer
 // object = [unit +8]; group records at battle state +0x5c0, 0x120 each; objects +0x124a0, 0x3f0.
 namespace {
-std::atomic<int> aura_mode{AuraOff}, aura_colour{0};
+std::atomic<int> aura_mode{AuraInRage}, aura_colour{0};
 struct AuraApplied {
     unsigned char* word = nullptr; ///< the group word we set a bit in
     std::uint16_t bit = 0;         ///< the bit we set (0: none)
@@ -206,6 +208,17 @@ std::atomic<int>& AuraColourSetting() {
 }
 
 void Tick() {
+    // Tests: DW8_TEST_RAGE=1 starts with Rage always ready and never running out (menu: CHEATS).
+    static const bool test_rage = [] {
+        const char* value = std::getenv("DW8_TEST_RAGE");
+        if (value && value[0] == '1') {
+            enabled[MaxRage] = true;
+            enabled[InfiniteRage] = true;
+            std::fprintf(stderr, "Cheats: DW8_TEST_RAGE: max Rage gauge and infinite Rage on\n");
+        }
+        return true;
+    }();
+    (void)test_rage;
     const auto on = [](Cheat c) { return enabled[c].load(std::memory_order_relaxed); };
     HookBlock* hooks = Hooks();
     Battle battle;

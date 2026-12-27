@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "ucport_settings.h"
+#include "ucport_cheats.h"
 #include "ucport_extras.h"
 #include "ucport_game.h"
+#include "ucport_menu_open.h"
 #include "ucport_passes.h"
 
 #include <algorithm>
@@ -43,6 +45,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.sharpen = i != 0;
     } else if (key == "sharpness") {
         v.sharpness = Clamp(f, 0.0f, 2.0f);
+    } else if (key == "dlss_sharpness") {
+        v.dlss_sharpness = Clamp(f, 0.0f, 1.0f);
     } else if (key == "dof_strength") {
         v.dof_strength = std::clamp(i, 0, 100);
     } else if (key == "anisotropic_filtering") {
@@ -56,12 +60,18 @@ void Set(Values& v, const std::string& key, const std::string& value) {
                                                       : AaOff;
     } else if (key == "taa_mode") {
         v.taa_mode = (value == "sharp" || value == "1") ? TaaSharp : TaaClassic;
-    } else if (key == "hair_aa") {
+    } else if (key == "hair_mask_test") { // only UC_HAIR_AA: older settings files have hair_aa=1
         v.hair_aa = i != 0;
     } else if (key == "hair_aa_strength") {
         v.hair_aa_strength = Clamp(f, 0.0f, 1.0f);
     } else if (key == "fov") {
         v.fov = std::clamp(i, 70, 150);
+    } else if (key == "rage_aura") {
+        UcCheats::AuraModeSetting() = value == "off"      ? UcCheats::AuraOff
+                                      : value == "always" ? UcCheats::AuraAlways
+                                                          : UcCheats::AuraInRage;
+    } else if (key == "rage_aura_colour") {
+        UcCheats::AuraColourSetting() = value == "blue" ? 1 : 0;
     } else if (key == "large_shaders") {
         v.large_shaders = std::clamp(i, 0, 1);
     } else if (key == "frame_pacing") {
@@ -87,6 +97,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
             if (value == DlssModelNames[m]) v.dlss_model = m;
         }
     } else if (key == "frame_gen") {
+        // dw8port: frame_gen=0|1 as well (1 = FSR 3.1, the provider for every graphics card).
+        if (value == "0" || value == "1") {
+            v.frame_gen = value == "1" ? FrameGenFsr3 : FrameGenOff;
+        }
         for (int g = 0; g < FrameGenCount; ++g) {
             if (value == FrameGenName(g)) v.frame_gen = g;
         }
@@ -124,6 +138,18 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.vrr = i != 0;
     } else if (key == "vsync") {
         v.vsync = i != 0;
+    } else if (key == "hdr") {
+        v.hdr = i != 0;
+    } else if (key == "hdr_peak") {
+        v.hdr_peak = i <= 0 ? 0 : std::clamp(i, 400, 10000);
+    } else if (key == "hdr_paper_white") {
+        v.hdr_paper_white = std::clamp(i, 80, 500);
+    } else if (key == "hdr_highlights") {
+        v.hdr_highlights = std::clamp(i, 0, 100);
+    } else if (key == "hdr_gamma") {
+        v.hdr_gamma = value == "srgb" ? 1 : 0;
+    } else if (key == "hdr_view") {
+        v.hdr_view = std::clamp(i, 0, 3);
     } else if (key == "fullscreen") {
         v.fullscreen = i != 0;
     } else if (key == "button_icons") {
@@ -133,6 +159,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
                 v.button_icons = n;
             }
         }
+    } else if (key == "menu_banner") {
+        v.menu_banner = i != 0;
     } else if (key == "menu_backdrop") {
         v.menu_backdrop = i != 0;
     } else if (key == "graphics_tab") {
@@ -150,6 +178,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
                 v.hud_layout = n;
             }
         }
+    } else if (UcMenuOpen::Read(key, value)) {
+        // dw8port: the in-game menu's drop-downs.
     } else if (UcExtras::SetSetting(key, value)) {
         // dw8port extras (ucport_extras.h): achievement notices, save backups, Discord.
     } else {
@@ -201,8 +231,9 @@ void Load() {
         {"UC_UPSCALE_PRESET", "preset"},            {"UC_OBJECT_MOTION", "object_motion"},
         {"UC_NO_DOF", "no_dof"},                    {"UC_DISABLED_PASSES", "disabled_passes"},
         {"UC_AA", "anti_aliasing"},               {"UC_TAA_MODE", "taa_mode"},
-        {"UC_HAIR_AA", "hair_aa"},                {"UC_HAIR_AA_STRENGTH", "hair_aa_strength"},
+        {"UC_HAIR_AA", "hair_mask_test"},                {"UC_HAIR_AA_STRENGTH", "hair_aa_strength"},
         {"UC_FRAME_GEN", "frame_gen"},              {"UC_FRAME_GEN_MULTIPLIER", "frame_gen_multiplier"},
+        {"UC_HDR_OUTPUT", "hdr"},                   {"UC_HDR_DEBUG", "hdr_view"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env)) {
@@ -210,10 +241,10 @@ void Load() {
         }
     }
     v.startup_preset = v.preset;
-    // dw8port: the upscalers run only as native-resolution anti-aliasing (menu Anti-aliasing),
-    // frame generation is broken here: the file's upscaler and frame generation are ignored.
+    // dw8port: the upscalers run only as native-resolution anti-aliasing (menu Anti-aliasing):
+    // the file's upscaler is ignored. Frame generation (ucport_frame_gen.h) is the file's
+    // frame_gen, off by default.
     v.upscaler = UpscalerOff;
-    v.frame_gen = FrameGenOff;
     SyncAntiAliasing();
     v.startup_upscaler = v.upscaler;
     v.startup_object_motion = v.object_motion;
@@ -228,6 +259,7 @@ void Load() {
     v.startup_frame_rate = v.frame_rate;
     v.startup_vrr = v.vrr;
     v.startup_vsync = v.vsync;
+    v.startup_hdr = v.hdr;
     if (const char* env = std::getenv("UC_FULLSCREEN"); env && env[0]) {
         v.fullscreen = env[0] == '1';
     }
@@ -257,6 +289,16 @@ unsigned LiveFrameLimit() {
     }
     const int fps = FrameRates[Get().frame_rate];
     return unsigned(fps);
+}
+
+bool ObjectMotionAtStart() {
+    static const bool on = [] {
+        const auto& v = Get();
+        const char* env = std::getenv("UC_OBJECT_MOTION_FG");
+        return (v.object_motion && v.upscaler != UpscalerOff) ||
+               (v.frame_gen != FrameGenOff && !(env && env[0] == '0'));
+    }();
+    return on;
 }
 
 const char* PresentMode() {
@@ -292,9 +334,11 @@ void SyncAntiAliasing() {
     if (v.upscaler.load(std::memory_order_relaxed) != upscaler) {
         v.upscaler.store(upscaler);
     }
-    if (upscaler != UpscalerOff && v.preset.load(std::memory_order_relaxed) != NativeAA) {
-        v.preset.store(NativeAA);
-    }
+}
+
+bool UpscalingAvailable() {
+    const int aa = Get().aa_mode.load(std::memory_order_relaxed);
+    return aa == AaFsr3 || aa == AaDlaa;
 }
 
 void ConfigureDlssSupport(bool available, const char* problem) {
@@ -317,8 +361,9 @@ bool FixedRenderSession() {
 
 int RenderPreset() {
     const auto& v = Get();
+    // dw8port: TAA (and no anti-aliasing) only at the native size; the menu keeps the choice.
     return FixedRenderSession() ? v.startup_preset :
-        v.upscaler == UpscalerTaa ? NativeAA : v.preset.load();
+        v.upscaler == UpscalerTaa || v.upscaler == UpscalerOff ? NativeAA : v.preset.load();
 }
 
 bool ResolutionNeedsRestart() {
@@ -332,11 +377,7 @@ bool ResolutionNeedsRestart() {
         v.vsync != v.startup_vsync) {
         return true;
     }
-    // DLSS renders the scene at the preset's size: a patch applied at start too.
-    const bool dlss = v.upscaler == UpscalerDlss, started_dlss = v.startup_upscaler == UpscalerDlss;
-    if (dlss != started_dlss || (dlss && v.preset != v.startup_preset)) {
-        return true;
-    }
+    // (dw8port: anti-aliasing and upscaling presets are live, DLSS included.)
     // TAA needs the live path (native guest targets): run.sh selects it on restart.
     return FixedRenderSession() &&
         (v.preset != v.startup_preset || v.output_res != v.startup_output_res ||
@@ -424,7 +465,7 @@ void Save() {
         return;
     }
     std::fprintf(file,
-                 "# ucport settings (in-game menu: Insert / L3+R3)\n"
+                 "# ucport settings (in-game menu: F10, Insert or L3+R3)\n"
                  "upscaler=%s\npreset=%d\nsharpen=%d\nsharpness=%.2f\njitter=%d\n"
                  "reactive=%d\nobject_motion=%d\nreactive_scale=%.2f\nreactive_threshold=%.2f\nreactive_max=%.2f\n"
                  "debug_view=%d\nshow_fps=%d\nfsr4_auto_exposure=%d\nfsr4_invert_jitter=%d\n",
@@ -434,6 +475,7 @@ void Save() {
                  v.reactive_scale.load(), v.reactive_threshold.load(), v.reactive_max.load(),
                  v.debug_view.load(), int(v.show_fps.load()),
                  int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()));
+    std::fprintf(file, "dlss_sharpness=%.2f\n", v.dlss_sharpness.load());
     std::fprintf(file, "dlss_model=%s\n",
                  DlssModelNames[std::clamp(v.dlss_model.load(), 0, DlssModelCount - 1)]);
     std::fprintf(file, "frame_gen=%s\nframe_gen_multiplier=%d\n", FrameGenName(v.frame_gen),
@@ -443,19 +485,29 @@ void Save() {
                  v.anisotropy.load() > 0 ? 1 << v.anisotropy.load() : 0);
     std::fprintf(file, "fov=%d\n", v.fov.load());
     {
+        const int aura = UcCheats::AuraModeSetting().load();
+        std::fprintf(file, "rage_aura=%s\nrage_aura_colour=%s\n",
+                     aura == UcCheats::AuraOff      ? "off"
+                     : aura == UcCheats::AuraAlways ? "always"
+                                                    : "rage",
+                     UcCheats::AuraColourSetting().load() ? "blue" : "red");
+    }
+    {
         static const char* const aa_names[AaCount] = {"off", "fxaa", "taa", "fsr3", "dlaa"};
         const int aa = v.aa_mode.load();
         std::fprintf(file, "anti_aliasing=%s\n", aa >= 0 && aa < AaCount ? aa_names[aa] : "off");
     }
-    std::fprintf(file, "taa_mode=%s\nhair_aa=%d\nhair_aa_strength=%.2f\n",
-                 v.taa_mode.load() == TaaSharp ? "sharp" : "classic", int(v.hair_aa.load()),
-                 v.hair_aa_strength.load());
+    std::fprintf(file, "taa_mode=%s\n",
+                 v.taa_mode.load() == TaaSharp ? "sharp" : "classic");
     std::fprintf(file, "large_shaders=%d\n", v.large_shaders.load());
     std::fprintf(file, "frame_pacing=%d\n", v.frame_pacing.load());
     std::fprintf(file, "hd_textures=%d\n", int(v.hd_textures.load()));
     std::fprintf(file, "dw3r_textures=%d\n", int(v.dw3r_textures.load()));
     std::fprintf(file, "vrr=%d\n", int(v.vrr.load()));
     std::fprintf(file, "vsync=%d\n", int(v.vsync.load()));
+    std::fprintf(file, "hdr=%d\nhdr_peak=%d\nhdr_paper_white=%d\nhdr_highlights=%d\nhdr_gamma=%s\n",
+                 int(v.hdr.load()), v.hdr_peak.load(), v.hdr_paper_white.load(),
+                 v.hdr_highlights.load(), v.hdr_gamma.load() ? "srgb" : "2.2");
     // Read by patches.py at start.
     for (int e = 0; e < EffectCount; ++e) {
         std::fprintf(file, "%s=%d\n", Effects[e].key, int(v.effects[e].load()));
@@ -472,7 +524,8 @@ void Save() {
                  FrameRates[v.frame_rate] ? std::to_string(FrameRates[v.frame_rate]).c_str() : "unlocked",
                  int(v.fullscreen.load()), icon_names[v.button_icons], int(v.menu_backdrop.load()));
     // dw8port: read by boot.sh (the game patch, text and banners of the native menu entries).
-    std::fprintf(file, "graphics_tab=%d\n", int(v.graphics_tab.load()));
+    std::fprintf(file, "graphics_tab=%d\nmenu_banner=%d\n", int(v.graphics_tab.load()),
+                 int(v.menu_banner.load()));
     // Uncharted fixes.
     std::fprintf(file, "no_dof=%d\ndisabled_passes=%s\n", int(v.no_dof.load()),
                  UcPasses::UserList().c_str());
@@ -480,18 +533,19 @@ void Save() {
         std::fprintf(file, "game_%s=%d\n", UcGame::Options[o].key,
                      int(v.game_options[o].load()));
     }
+    UcMenuOpen::Write(file);
     UcExtras::SaveSettings(file); // dw8port extras: only keys that differ from the default
     std::fclose(file);
     seen = FileTime();
 }
 
 float PresetScale(int preset) {
-    static constexpr float scales[PresetCount] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
+    static constexpr float scales[PresetCount] = {1.0f, 1.3f, 1.5f, 1.7f, 2.0f, 3.0f};
     return scales[std::clamp(preset, 0, PresetCount - 1)];
 }
 
 const char* PresetName(int preset) {
-    static constexpr const char* names[PresetCount] = {"Native AA", "Quality", "Balanced",
+    static constexpr const char* names[PresetCount] = {"Native AA", "Ultra Quality", "Quality", "Balanced",
                                                        "Performance", "Ultra Performance"};
     return names[std::clamp(preset, 0, PresetCount - 1)];
 }

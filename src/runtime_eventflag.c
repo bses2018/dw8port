@@ -9,6 +9,9 @@
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
 enum { ATTR_SINGLE=0x10, ATTR_MULTI=0x20,
        WAIT_AND=0x01, WAIT_OR=0x02, CLEAR_ALL=0x10, CLEAR_PAT=0x20 };
@@ -17,6 +20,8 @@ typedef struct Waiter {
     uint32_t mode;
     int32_t result;
     int done;
+    unsigned long thread;   /* for runtime_eventflag_dump (hang reports) */
+    uint64_t since_ms;
     pthread_cond_t event;
     struct Waiter *next;
 } Waiter;
@@ -88,6 +93,9 @@ static int32_t wait_flag(Flag *handle,uint64_t pattern,uint32_t mode,uint64_t *r
     else if (timeout && !*timeout) { result=ERR(60); ++timed_out; if (result_bits) *result_bits=f->bits; }
     else {
         Waiter w={.pattern=pattern,.mode=mode};
+#ifdef _WIN32
+        w.thread=GetCurrentThreadId(); w.since_ms=GetTickCount64();
+#endif
         pthread_condattr_t attr;
         host_check(pthread_condattr_init(&attr));
         host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
@@ -146,6 +154,31 @@ static ABI int32_t evf_set(Flag *handle,uint64_t pattern) {
     pthread_mutex_unlock(&lock);
     return result;
 }
+/* ucport: after dw8xl-pc-port c4b74c7 (runtime_extra.c). Sets bits only when a thread is queued
+ * on the flag, none of them is set and *nonzero (when given) is not 0: wakes a sleeping worker
+ * the game forgot to wake (runtime_jobqueue.c), never one that is busy. One lock covers the
+ * checks and the set. Returns 1 when it woke one; 0 nobody waits; 2 the bits are already set;
+ * 3 *nonzero is 0; -1 not a live flag. */
+int runtime_eventflag_set_if_waited(void *handle,uint64_t bits,const uint32_t *nonzero) {
+    pthread_mutex_lock(&lock);
+    Flag *f=find(handle);
+    int state=-1;
+    if (f) {
+        state=!f->first ? 0 : (f->bits&bits) ? 2 : (nonzero && !*(const volatile uint32_t *)nonzero) ? 3 : 1;
+        if (state==1) { f->bits|=bits; ++sets; release(f); }
+    }
+    pthread_mutex_unlock(&lock);
+    return state;
+}
+/* The flag's name, for the log ("?" when it is not a live flag). The text is copied. */
+const char *runtime_eventflag_name(void *handle) {
+    static _Thread_local char name[32];
+    pthread_mutex_lock(&lock);
+    Flag *f=find(handle);
+    snprintf(name,sizeof(name),"%s",f ? f->name : "?");
+    pthread_mutex_unlock(&lock);
+    return name;
+}
 static ABI int32_t evf_clear(Flag *handle,uint64_t pattern) {
     pthread_mutex_lock(&lock);
     Flag *f=find(handle);
@@ -197,6 +230,23 @@ uintptr_t runtime_eventflag_resolve(const char *name) {
     if (!strcmp(name,"9lvj5DjHZiA#p#J")) return (uintptr_t)evf_poll;
     if (!strcmp(name,"PZku4ZrXJqg#p#J")) return (uintptr_t)evf_cancel;
     return 0;
+}
+/* ucport: after dw8xl-pc-port 8f854dd (runtime_extra.c runtime_eventflag_dump). Who waits on which
+ * flag right now, for hang reports (runtime_hangwatch.c). */
+void runtime_eventflag_dump(FILE *out) {
+    uint64_t now=0;
+#ifdef _WIN32
+    now=GetTickCount64();
+#endif
+    fprintf(out,"Event flag waiters:\n");
+    pthread_mutex_lock(&lock);
+    for (const Flag *f=registry;f;f=f->next)
+        for (const Waiter *w=f->first;w;w=w->next)
+            fprintf(out,"  thread %lu waits %llu ms on '%s' (%p attr 0x%x) for 0x%llx mode 0x%x; bits now 0x%llx, waiters %u\n",
+                    w->thread,(unsigned long long)(now-w->since_ms),f->name,(const void *)f,f->attr,
+                    (unsigned long long)w->pattern,w->mode,(unsigned long long)f->bits,f->active);
+    pthread_mutex_unlock(&lock);
+    fflush(out);
 }
 void runtime_eventflag_report(void) {
     pthread_mutex_lock(&lock);

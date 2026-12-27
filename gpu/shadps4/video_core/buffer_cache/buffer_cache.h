@@ -116,6 +116,13 @@ public:
     /// Return true when a region is modified from the CPU
     [[nodiscard]] bool IsRegionCpuModified(VAddr addr, size_t size);
 
+    /// dw8port (UC_LAZY_VERTEX_RANGE): whether the whole range lies inside one region shared
+    /// with the GPU (UC_SHARED_BUFFERS): ObtainBuffer then returns the shared binding and
+    /// synchronizes nothing. GPU command thread / draw recording thread.
+    [[nodiscard]] bool IsInsideShared(VAddr addr, u64 size) {
+        return has_shared.load(std::memory_order_relaxed) && InsideSharedSlow(addr, size);
+    }
+
     /// Return true when a region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(VAddr addr, size_t size);
     /// ucport: whether a GPU write (a written buffer binding) covered any byte of the range
@@ -157,6 +164,74 @@ public:
     /// ucport: the guest unmaps [device_addr, device_addr + size): shared regions there end
     /// (after the GPU work that uses them). GPU side.
     void UnmapShared(VAddr device_addr, u64 size);
+
+    /// dw8port (UC_SHARED_ORDER): the scheduler tick of the last binding of shared memory (0:
+    /// none yet): what a guest fence recorded after it has to wait for. The thread that records.
+    [[nodiscard]] u64 SharedBoundTick() const noexcept {
+        return shared_bound_tick;
+    }
+    /// dw8port (UC_SHARED_ORDER=3): the thread that records, after a draw or dispatch: shared
+    /// memory bound since the last call is read by the submission that is open now (the work
+    /// may have been submitted between the binding and the command).
+    void CommitSharedUse() {
+        if (shared_use_open) {
+            NoteSharedUse();
+            shared_use_open = false;
+        }
+    }
+    /// The tick a fence recorded now waits for. A use not followed by a draw yet (buffer copies,
+    /// image uploads) counts as part of the open submission.
+    [[nodiscard]] u64 SharedFenceTick() {
+        if (shared_use_open) {
+            NoteSharedUse(); // stays open: the command may still come
+        }
+        return shared_bound_tick;
+    }
+    /// dw8port (UC_SHARED_ORDER): a shader that reaches guest memory through the BDA page
+    /// table may read shared memory without a binding of its own.
+    void NoteSharedUse();
+    /// As NoteSharedUse, for the page table's binding: shaders only read through it (ReadConst).
+    void NoteSharedTableUse();
+    /// dw8port: guest memory holds the range's current contents: the GPU has not written it, or
+    /// has finished writing it into memory shared with the guest. The thread that records.
+    [[nodiscard]] bool GuestIsCurrent(VAddr device_addr, u64 size);
+    /// True when CommitSharedUse has something to note.
+    [[nodiscard]] bool SharedUseOpen() const noexcept {
+        return shared_use_open;
+    }
+    /// dw8port (UC_SHARED_ORDER=3): the draw being recorded: its place in the command stream,
+    /// counted at every packet that may order guest writes against draws (0: not known). Copies
+    /// of larger ranges are reused by the draws with the same number.
+    void SetLateEpoch(u64 epoch) noexcept {
+        late_epoch = epoch;
+    }
+
+    /// dw8port (UC_SHARED_CHECK=1): samples read-only bindings of shared memory when they are
+    /// recorded and looks again while the GPU works: was the memory rewritten before the GPU
+    /// had finished the submission that reads it? Counted in the 5 s "Shared check" line.
+    [[nodiscard]] bool SharedCheckOn() const noexcept {
+        return shared_check_on;
+    }
+    /// A write to guest memory that is not the game's (fence label, DMA, WriteData). Any thread.
+    void NoteSharedCheckWrite(VAddr address, u64 size) {
+        if (shared_check_on) {
+            SharedCheckGpuWrite(address, size);
+        }
+    }
+    /// The shader and kind ('B' buffer, 'V' vertices, 'I' indices) of the next binding.
+    void SetSharedCheckContext(u64 shader, char kind) noexcept {
+        check_shader = shader;
+        check_kind = kind;
+    }
+    /// True for the draws whose vertex range is to be worked out although it lies in shared
+    /// memory (the sample then covers what the draw reads, not the whole ring).
+    [[nodiscard]] bool SharedCheckWantsRange() noexcept {
+        if (!shared_check_on || ++check_range_count % check_every != 0) {
+            return false;
+        }
+        check_forced = 8;
+        return true;
+    }
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
@@ -243,7 +318,7 @@ private:
     vk::UniqueCommandPool fast_pool;
     std::array<FastReadbackSlot, 8> fast_slots;
     bool fast_readback = false;
-    /// dw8port (write window, agents/parallel_gpu.md): UC_WRITE_WINDOW=<KiB> unprotects the
+    /// dw8port (write window): UC_WRITE_WINDOW=<KiB> unprotects the
     /// aligned window around every guest write fault regardless of toggle bit 65536 (which the
     /// DW8 default mask keeps off). 0 = the Uncharted behaviour (UC_FAULT_WINDOW + the toggle).
     /// While the file `write_window_off` exists (polled every 250 ms from the fault handler)
@@ -312,7 +387,7 @@ private:
     };
     IntervalList<Backing> resident_ranges;
 
-    /// dw8port (PinnedVertexPool, UC_PINNED_POOL=1; agents/fire_cost.md): large read-only vertex
+    /// dw8port (PinnedVertexPool, UC_PINNED_POOL=1): large read-only vertex
     /// ranges the guest rewrites every frame (the particle vertex pool). Pinned pages stay
     /// writable and CPU modified (MemoryTracker::PinRegion); every read-only binding that
     /// overlaps a pinned range (any base or size) is served by a stream copy of the bytes the
@@ -430,6 +505,41 @@ private:
     std::atomic<VAddr> shared_hi{0};
     u64 shared_bytes = 0;
     bool shared_bound = false; ///< a binding used a region since the last sync (UC_SHARED_SYNC)
+    // dw8port (UC_SHARED_ORDER=3): GPU writes to shared memory that may still have to run, and
+    // this submission's copies of larger ranges read after the scene.
+    struct PendingSharedWrite {
+        VAddr begin, end;
+        u64 tick;
+    };
+    struct LateCopy {
+        VAddr address;
+        u64 size, offset, epoch, tick;
+    };
+    static constexpr u64 LATE_COPY_MAX = 512_KB;    ///< largest range copied after the scene
+    static constexpr u64 LATE_COPY_BUDGET = 4_MB;   ///< copies of ranges over 16 KB per submission
+    void NotePendingSharedWrite(VAddr begin, VAddr end);
+    bool SharedWritePending(VAddr begin, VAddr end);
+    std::optional<std::pair<const Buffer*, u64>> LateSharedCopy(VAddr device_addr, u32 size,
+                                                                bool is_texel_buffer);
+    std::vector<PendingSharedWrite> pending_shared_writes;
+    std::vector<LateCopy> late_copies;
+    u64 late_epoch = 0, late_copy_tick = 0, late_copy_bytes = 0;
+    bool shared_use_open = false; ///< dw8port: bound, its command not known to be recorded
+    u64 shared_bound_tick = 0; ///< dw8port (UC_SHARED_ORDER): see SharedBoundTick()
+    const u8* shared_bound_host = nullptr; ///< host address of the last shared binding
+    // dw8port (UC_SHARED_CHECK)
+    struct SharedCheck;
+    std::shared_ptr<SharedCheck> shared_check;
+    bool shared_check_on = false;
+    u32 check_every = 4;       ///< UC_SHARED_CHECK_EVERY: one binding in this many is sampled
+    u32 check_count = 0;
+    u32 check_range_count = 0;
+    u32 check_forced = 0;      ///< narrowed vertex bindings to sample next
+    u64 check_shader = 0;
+    char check_kind = '?';
+    void SharedCheckSample(VAddr device_addr, u32 size, VAddr sync_addr, u64 sync_size);
+    void SharedCheckGpuWrite(VAddr device_addr, u64 size);
+    void PrintSharedCheck();
     boost::container::small_vector<VertexCandidate, 16> vertex_candidates;
 
     struct ShareStats {
@@ -439,6 +549,9 @@ private:
         u64 last_bindings = 0, last_written = 0, last_readbacks = 0, last_readback_bytes = 0;
         u64 last_write_hits = 0, last_read_hits = 0, last_requests = 0;
         u32 refusal_prints = 0;
+        // dw8port (UC_SHARED_ORDER): the fence hold's counters at the last print
+        u64 last_held = 0, last_inline = 0, last_hold_ns = 0, last_timeouts = 0, last_lost = 0,
+            last_flushes = 0, last_drains = 0;
     } share_stats;
     /// Guest accesses that hit GPU data inside a noted GPU-written binding (any thread): writes
     /// (what sharing is requested from) and reads (never shared from by default: the 5 s line
@@ -451,10 +564,11 @@ private:
     void NoteGpuWrite(VAddr address, u64 size);
     /// A guest thread wrote or read `address` while its page held GPU data (any thread).
     void NoteHotCpuAccess(VAddr address, u64 size, bool is_write);
-    /// A guest write that hit GPU data counts for every GPU-written binding in the written
-    /// range, not only for those on its first page (the guest copy hook reports whole memcpy
-    /// ranges). On by default; UC_SHARED_RANGE_HITS=0 turns it off.
-    bool share_range_hits = true;
+    bool InsideSharedSlow(VAddr device_addr, u64 size);
+    /// dw8port (UC_SHARED_RANGE_HITS=1): a guest write that hit GPU data
+    /// counts for every GPU-written binding in the written range, not only for those on its
+    /// first page (the guest copy hook reports whole memcpy ranges).
+    bool share_range_hits = false;
     /// Ends the regions whose guest range no longer maps the imported storage (a fixed mapping
     /// placed over a live one changes it without an unmap notification).
     void CheckSharedBacking();

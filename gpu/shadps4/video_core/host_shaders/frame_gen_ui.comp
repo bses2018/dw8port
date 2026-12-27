@@ -1,30 +1,75 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// ucport: frame generation (FSR 3.1) interpolates the game's picture without its UI; this
-// frame's UI goes over the generated frame: where the finished frame differs from the picture
-// without UI, its pixel replaces the generated one.
+// ucport: frame generation interpolates the game's picture without its UI; this frame's UI goes
+// over the generated frame: where the finished frame differs from the picture without UI, its
+// pixel replaces the generated one.
+// dw8port: the names and health bars over the enemies move with the world: in the tiles of such a
+// label its pixels come from where the frame has them, `shift` away (ui_labels.h).
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(binding = 0, rgba8) uniform image2D generated_img;
+// dw8port: written only, in the frame's own format (RGBA8, or RGBA16F for HDR output).
+layout(binding = 0) uniform writeonly image2D generated_img;
 layout(binding = 1) uniform texture2D color_tex;   // the finished frame
 layout(binding = 2) uniform texture2D hudless_tex; // the same frame without its UI
+layout(binding = 3, std430) readonly buffer Labels {
+    vec2 shift[256];  // by label: from the generated frame's pixel to the frame's
+    uint tiles[];     // a byte each: 0 = UI as in the frame, 255 = UI fixed on the screen, a label
+};
 
 layout(push_constant) uniform Constants {
     ivec2 size;
+    float threshold; // 1.5 / 255 for 8-bit frames
+    int tile;        // pixels per tile, 0 = no labels to move
+    int columns;
 };
+
+uint Tile(ivec2 pixel) {
+    const uint index = uint(pixel.y / tile * columns + pixel.x / tile);
+    return (tiles[index >> 2] >> ((index & 3u) * 8u)) & 255u;
+}
+
+bool Ui(ivec2 pixel, out vec3 color, out vec3 hudless) {
+    color = texelFetch(color_tex, pixel, 0).rgb;
+    hudless = texelFetch(hudless_tex, pixel, 0).rgb;
+    const vec3 difference = abs(color - hudless);
+    // Both went through the same passes: equal outside the UI up to rounding.
+    return max(difference.r, max(difference.g, difference.b)) > threshold;
+}
 
 void main() {
     const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (pixel.x >= size.x || pixel.y >= size.y) {
         return;
     }
-    const vec3 color = texelFetch(color_tex, pixel, 0).rgb;
-    const vec3 hudless = texelFetch(hudless_tex, pixel, 0).rgb;
-    const vec3 difference = abs(color - hudless);
-    // Both went through the same passes: equal outside the UI up to rounding.
-    if (max(difference.r, max(difference.g, difference.b)) > 1.5 / 255.0) {
-        imageStore(generated_img, pixel, vec4(color, 1.0));
+    vec3 color, hudless;
+    const uint label = tile > 0 ? Tile(pixel) : 0u;
+    if (label == 0u || label == 255u) {
+        if (Ui(pixel, color, hudless)) {
+            imageStore(generated_img, pixel, vec4(color, 1.0));
+        }
+        return;
+    }
+    // Between four of the frame's pixels: the label moves smoothly, not in whole pixels.
+    const vec2 source = vec2(pixel) + shift[label];
+    const ivec2 base = ivec2(floor(source));
+    const vec2 part = source - vec2(base);
+    vec3 sum = vec3(0.0);
+    float covered = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const ivec2 offset = ivec2(i & 1, i >> 1);
+        const vec2 w = mix(vec2(1.0) - part, part, vec2(offset));
+        const float weight = w.x * w.y;
+        // A label coming in over the edge of the screen: the frame has nothing of it out there.
+        const ivec2 at = clamp(base + offset, ivec2(0), size - 1);
+        const bool inside = at == base + offset;
+        const uint there = Tile(at);
+        const bool ui = Ui(at, color, hudless) && inside && there != 0u && there != 255u;
+        sum += weight * (ui ? color : hudless);
+        covered += ui ? weight : 0.0;
+    }
+    if (covered > 0.02) {
+        imageStore(generated_img, pixel, vec4(sum, 1.0));
     }
 }

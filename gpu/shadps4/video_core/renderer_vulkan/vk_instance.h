@@ -99,6 +99,24 @@ public:
         return readback_queue;
     }
 
+    /// ucport: presents go to a queue of their own (UC_PRESENT_QUEUE=1, the graphics family's
+    /// third queue; from dw8xl-pc-port 247cfb5), so a driver that blocks in vkQueuePresentKHR
+    /// does not hold the game's GPU work. Else presents use the graphics queue.
+    bool HasSeparatePresentQueue() const {
+        return present_queue != graphics_queue;
+    }
+
+    /// ucport: swapchains can refuse exclusive fullscreen (VK_EXT_full_screen_exclusive enabled
+    /// for UC_NO_EXCLUSIVE_FULLSCREEN=1; from dw8xl-pc-port de41c12).
+    bool IsFullScreenExclusiveSupported() const {
+        return full_screen_exclusive;
+    }
+
+    /// dw8port: VK_EXT_hdr_metadata is enabled (only with the HDR setting on, ucport_hdr.h).
+    bool IsHdrMetadataSupported() const {
+        return hdr_metadata;
+    }
+
     TracyVkCtx GetProfilerContext() const {
         return profiler_context;
     }
@@ -292,6 +310,13 @@ public:
                vk13_features.shaderIntegerDotProduct && compute_shader_derivatives &&
                compute_shader_derivatives_features.computeDerivativeGroupLinear &&
                features.shaderStorageImageExtendedFormats;
+    }
+
+    /// dw8port: FSR 3.1 frame generation's shaders (frame interpolation, optical flow) take
+    /// derivatives in compute with linear groups.
+    bool IsFsr3FrameGenSupported() const {
+        return compute_shader_derivatives &&
+               compute_shader_derivatives_features.computeDerivativeGroupLinear;
     }
 
     /// ucport: FSR 4.1.1 (INT8 model passes and VK_VALVE_shader_mixed_float_dot_product).
@@ -560,6 +585,8 @@ private:
     u32 queue_family_index{0};
     bool readback_queue_available{false};
     vk::Queue readback_queue;
+    bool full_screen_exclusive{}; ///< ucport: VK_EXT_full_screen_exclusive (UC_NO_EXCLUSIVE_FULLSCREEN)
+    bool hdr_metadata{};          ///< dw8port: VK_EXT_hdr_metadata (HDR output)
     bool custom_border_color{};
     bool fragment_shader_barycentric{};
     bool amd_shader_explicit_vertex_parameter{};

@@ -123,6 +123,11 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
         return ctx.OpLoad(ctx.F32[1],
                           ctx.OpAccessChain(ctx.input_f32, ctx.gl_in, ctx.ConstU32(index),
                                             ctx.ConstU32(0U), ctx.ConstU32(comp)));
+    case IR::Attribute::FragCoordRaw:
+        // ucport: from dw8xl-pc-port daa76bf (#19): raw raster coordinate, not mapped to guest
+        // pixels (FragCoordDitherPass, UC_FRAGCOORD_DITHER=1).
+        return ctx.OpLoad(ctx.F32[1],
+                          ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)));
     case IR::Attribute::FragCoord: {
         const Id value = ctx.OpLoad(ctx.F32[1],
             ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)));
@@ -135,8 +140,9 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
         const Id dimension = comp == 0
             ? ctx.OpBitwiseAnd(ctx.U32[1], packed, ctx.ConstU32(65535u))
             : ctx.OpShiftRightLogical(ctx.U32[1], packed, ctx.ConstU32(16u));
-        const auto native_scene = Vulkan::SceneResolution::NativeScene();
-        const Id native = ctx.ConstU32(comp == 0 ? native_scene.first : native_scene.second);
+        // dw8port: a fixed reference, whatever the output resolution (cached shaders).
+        const Id native = ctx.ConstU32(comp == 0 ? Vulkan::SceneResolution::ShaderWidth
+                                                 : Vulkan::SceneResolution::ShaderHeight);
         const Id safe = ctx.OpSelect(ctx.U32[1],
             ctx.OpIEqual(ctx.U1[1], dimension, ctx.u32_zero_value), native, dimension);
         return ctx.OpFMul(ctx.F32[1], value, ctx.OpFDiv(ctx.F32[1],

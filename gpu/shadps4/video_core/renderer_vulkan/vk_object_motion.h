@@ -39,7 +39,8 @@ public:
     }
 
     using DrawInfo = Motion::Draw;
-    u32 PrepareDraw(const DrawInfo& draw);
+    /// `place`: where a skinned draw stands (Motion::PlaceOf): matched by it when valid.
+    u32 PrepareDraw(const DrawInfo& draw, const Motion::Place& place = {});
     /// Small skeletons: whether the bone palette changed (Motion::History::Moving).
     bool Moving(const Motion::History::GateKey& key, u64 palette) {
         return history.Moving(key, palette);

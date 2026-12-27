@@ -13,7 +13,7 @@ Interactive Entertainment; players supply their own dump of the game.
 | [Supermedo's Windows port](https://github.com/Supermedo/bloodborne_pc) and [uncharted_pc](https://github.com/Supermedo/uncharted_pc) | The Windows build, launcher ideas, frame generation and the Uncharted port this DW8 port was forked from | GPL-2.0-or-later |
 | [shadPS4-Bloodborne-DLSS-FSR](https://github.com/IFreemz/shadPS4-Bloodborne-DLSS-FSR) by IFreemz | The original DLSS bridge (`gpu/dlss_bridge`) | MIT |
 | [OCTR-NitroFueled-PC](https://github.com/Ryu7w7/OCTR-NitroFueled-PC) by Ryu7w7 | The design of the launcher window (`launcher/windows`) | GPL-2.0-or-later |
-| [dw8xl-pc-port](https://github.com/worrycloud23/dw8xl-pc-port) by worrycloud23 | The shared guest memory fix for the fire effects (`gpu/shadps4/video_core/buffer_cache/buffer_cache_shared.cpp` and its hooks), adapted | GPL-2.0-or-later |
+| [dw8xl-pc-port](https://github.com/worrycloud23/dw8xl-pc-port) by worrycloud23 | The shared guest memory fix for the fire effects (`gpu/shadps4/video_core/buffer_cache/buffer_cache_shared.cpp` and its hooks) and the heat haze pass with upscaling (`gpu/shadps4/video_core/renderer_vulkan/vk_scene_resolution.cpp`), adapted | GPL-2.0-or-later |
 | [zmod](https://github.com/Fragonite/zmod) by Fragonite | Reference for how the PC version's frame-time scaling behaves (no code copied) | - |
 
 ## Libraries
@@ -23,6 +23,7 @@ Interactive Entertainment; players supply their own dump of the game.
 | [FSR-Vulkan](https://github.com/FireBurn/FSR-Vulkan) (AMD FidelityFX FSR 3.1 on Vulkan) | `gpu/third_party/fsr-vulkan` (submodule, patches in `gpu/patches`) | MIT |
 | [Dear ImGui](https://github.com/ocornut/imgui) | `gpu/third_party/imgui` (submodule) | MIT |
 | [LibAtrac9](https://github.com/Thealexbarney/LibAtrac9) | `third_party/LibAtrac9` (submodule) | MIT |
+| [stb_vorbis](https://github.com/nothings/stb) by Sean Barrett | `third_party/stb` (the Japanese voice import, `tools/voice`) | MIT or public domain |
 | [magic_enum](https://github.com/Neargye/magic_enum) | submodule | MIT |
 | [miniz](https://github.com/richgel999/miniz) | submodule | MIT |
 | [xbyak](https://github.com/herumi/xbyak) | submodule | BSD-3-Clause |
@@ -35,6 +36,8 @@ Interactive Entertainment; players supply their own dump of the game.
 | SDL3, FFmpeg, Vulkan loader, protobuf, OpenSSL, zlib, ... | MSYS2 CLANG64 packages, shipped as DLLs in release builds | their own licenses (`licenses/` in the release) |
 | [Python](https://www.python.org) 3.15.2, embeddable package for Windows | `python/` in release builds, unmodified from python.org | PSF License Agreement and the licenses of its bundled parts (`python/LICENSE.txt`, also `licenses/Python-LICENSE.txt`) |
 | [Pillow](https://python-pillow.github.io) 13.0.0, PyPI wheel for Windows | `pylibs/` in release builds, unmodified from PyPI | MIT-CMU, and the licenses of the libraries built into the wheel (FreeType, libjpeg-turbo, zlib-ng, libpng, ...), all in `licenses/Pillow-LICENSE.txt` |
+| [ncnn](https://github.com/Tencent/ncnn) 1.0.20261020, PyPI wheel for Windows | `pylibs/` in release builds, unmodified from PyPI (runs the DLC outfit converter) | BSD-3-Clause, with the zlib and BSD-2-Clause notices of its parts (`licenses/ncnn-LICENSE.txt`) |
+| [DirectXTex](https://github.com/microsoft/DirectXTex) texconv, release may2026 | `tools/dlc/texconv.exe` in release builds, unmodified from Microsoft | MIT (`licenses/DirectXTex-LICENSE.txt`) |
 | [numpy](https://numpy.org) 2.5.5, PyPI wheel for Windows | `pylibs/` in release builds, unmodified from PyPI | BSD-3-Clause, and the licenses of its bundled parts (OpenBLAS, LAPACK, GCC runtime libraries, ...), in `licenses/numpy/` |
 
 ## HD textures (optional, made on the player's PC)

@@ -6,6 +6,7 @@
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "core/emulator_settings.h"
+#include "shader_recompiler/ucport_fragcoord_dither.h"
 
 #include "video_core/cache_storage.h"
 #include "ucport_settings.h"
@@ -115,7 +116,11 @@ void DataBase::Open() {
         // ucport: UC_DMA_TABLES compiles shaders differently: its own folder keeps both warm.
         cache_path = GetUserPath(PathType::CacheDir) /
                      (std::string{game_info.GameSerial()} +
-                      (UcWalkerPatch::DmaTables() ? "-dma-tables" : ""));
+                      (UcWalkerPatch::DmaTables() ? "-dma-tables" : "") +
+                      // ucport: UC_FRAGCOORD_DITHER=1 translates some pixel shaders differently
+                      // (Shader::Profile::fragcoord_dither_raw): its own folder, so switching
+                      // it never clears the main cache.
+                      (Shader::UcFragCoordDither() ? "-dither" : ""));
         // dw8port: UC_SHADER_CACHE_SUFFIX=-test keeps a separate cache folder (a first-start /
         // shader prebuild test that leaves the real cache alone). Unset: as before.
         if (const char* suffix = std::getenv("UC_SHADER_CACHE_SUFFIX"); suffix && *suffix) {
@@ -129,7 +134,7 @@ void DataBase::Open() {
             // start, env UC_OBJECT_MOTION=1; hair mask: hair_aa, env UC_HAIR_AA=1).
             const auto& settings = UcSettings::Get();
             const bool aa_at_start = settings.upscaler != UcSettings::UpscalerOff;
-            if (aa_at_start && settings.object_motion) {
+            if (UcSettings::ObjectMotionAtStart()) {
                 cache_path += "-motion";
             }
             if (aa_at_start && settings.hair_aa) {

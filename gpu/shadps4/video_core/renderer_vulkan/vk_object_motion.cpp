@@ -62,7 +62,8 @@ ObjectMotion::ObjectMotion(const Instance& instance_, Scheduler& scheduler_)
     }
     // Pipeline selection limits the extra attachment and vertex stores to likely
     // animated draws. A setting or environment override can still disable the path.
-    if (!UcSettings::Get().object_motion || !aa_at_start) {
+    // dw8port: frame generation needs the characters' own motion (off: camera only, doubled edges).
+    if (!UcSettings::ObjectMotionAtStart()) {
         std::puts("Object motion: off (enable in menu or UC_OBJECT_MOTION=1)");
         return;
     }
@@ -108,12 +109,14 @@ void ObjectMotion::OnFrameStart() {
     if (UcStats::enabled && (frame % 600) == 0 && history.stats.draws) {
         const auto& s = history.stats;
         std::printf("Object motion: %llu draws, %llu stored, %llu with history, %llu unmatched, "
-                    "%llu capacity skips, %llu invalid, %llu still, %llu loose (600 frames); last frame %u/%u vertices; "
+                    "%llu capacity skips, %llu invalid, %llu still, %llu loose, %llu by place, %llu strangers "
+                    "(600 frames); last frame %u/%u vertices; "
                     "index ranges %llu reused, %llu scanned (%llu found changed), %zu cached\n",
                     (unsigned long long)s.draws, (unsigned long long)s.stored,
                     (unsigned long long)s.loaded, (unsigned long long)s.unmatched,
                     (unsigned long long)s.exhausted, (unsigned long long)s.invalid,
                     (unsigned long long)s.still, (unsigned long long)s.loose,
+                    (unsigned long long)s.placed, (unsigned long long)s.strangers,
                     history.Used(), PositionsPerFrame, (unsigned long long)index_ranges.stats.hits,
                     (unsigned long long)index_ranges.stats.scans,
                     (unsigned long long)index_ranges.stats.stale, index_ranges.Size());
@@ -147,11 +150,13 @@ void ObjectMotion::OnFrameStart() {
     });
 }
 
-u32 ObjectMotion::PrepareDraw(const DrawInfo& draw) {
+u32 ObjectMotion::PrepareDraw(const DrawInfo& draw, const Motion::Place& place) {
     if (!enabled || UcToggle::Disabled(1u << 29) || params_used >= ParamsPerFrame) {
         return 0;
     }
-    const auto allocation = history.Prepare(draw);
+    // Toggle bit 23 (test): matched by the order of the draws again, as before 2026-12-25.
+    const auto allocation = UcToggle::Disabled(1u << 23) ? history.Prepare(draw)
+                                                         : history.Prepare(draw, place);
     u32 flags = (allocation.store ? Shader::MotionVectors::FlagStore : 0) |
                 (allocation.load ? Shader::MotionVectors::FlagLoad : 0);
     if (!flags) {

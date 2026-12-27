@@ -1,0 +1,34 @@
+From: dw8port
+Subject: [PATCH] FSR 3.1 bridge: memory barrier before every compute pass
+
+Images that stay in GENERAL between two passes had no barrier, so a pass could
+start before the previous one finished. Optical flow scene-change detection then
+read a half-built histogram and reported a scene change on almost every frame:
+frame interpolation returned a copy of the current frame (RTX 4090).
+---
+diff --git a/src/ffx_vk_fsr3_3_1_5_bridge.cpp b/src/ffx_vk_fsr3_3_1_5_bridge.cpp
+index 2ac0e2e..9aeb774 100644
+--- a/src/ffx_vk_fsr3_3_1_5_bridge.cpp
++++ b/src/ffx_vk_fsr3_3_1_5_bridge.cpp
+@@ -488,6 +488,21 @@ static bool record_compute_job(FfxVkFsr3_3_1_5Bridge* bridge,
+             &pipeline->pipeline, descriptorResources, descriptorCount,
+             &descriptorSet->descriptorSet) != FFX_VK_PORTABLE_OK)
+         return false;
++    /* ucport: every pass depends on what the pass before it wrote. Images that
++     * stay in GENERAL between two dispatches got no barrier from
++     * ensure_image_layout, so a pass could start before the previous one had
++     * finished: optical flow's scene-change detection then read a half-built
++     * histogram, reported a scene change on almost every frame, and frame
++     * interpolation returned a copy of the current frame (seen on an RTX 4090). */
++    {
++        VkMemoryBarrier passBarrier{};
++        passBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++        passBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++        passBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u,
++                             &passBarrier, 0u, nullptr, 0u, nullptr);
++    }
+     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline.pipeline);
+     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                             pipeline->pipeline.pipelineLayout, 0u, 1u,

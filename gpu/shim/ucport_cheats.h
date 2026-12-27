@@ -39,6 +39,7 @@ bool InBattle();
 /// dw8port: the officer aura on the players (the red / blue flame aura enemy officers have; the
 /// word at group record +0x6c that the game's effect mask 0x54a780 reads). Applied by Tick.
 enum AuraMode : int { AuraOff = 0, AuraInRage = 1, AuraAlways = 2 };
+/// On in Rage by default and saved with the settings (GAME tab, "Rage aura"): a visual option, not a cheat.
 std::atomic<int>& AuraModeSetting();   ///< AuraMode
 std::atomic<int>& AuraColourSetting(); ///< 0 red, 1 blue
 

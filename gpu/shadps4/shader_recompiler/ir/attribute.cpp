@@ -130,6 +130,8 @@ std::string NameOf(Attribute attribute) {
         return "LocalInvocationIndex";
     case Attribute::FragCoord:
         return "FragCoord";
+    case Attribute::FragCoordRaw: // ucport: from dw8xl-pc-port daa76bf
+        return "FragCoordRaw";
     case Attribute::BaryCoordNoPersp:
         return "BaryCoordNoPersp";
     case Attribute::BaryCoordNoPerspCentroid:

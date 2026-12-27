@@ -142,6 +142,12 @@ void main() {
             !any(isnan(object_motion.rg)) &&
             !any(isinf(object_motion.rg))) {
             result = object_motion.rg;
+            // dw8port: a vector that needs more than 2 m of movement in one frame (at this depth)
+            // is another object's place: the camera's vector then. 1 unit = 1 cm.
+            const float reach = 200.0 * 0.5 * size.y * abs(P.y) / max(z, 1.0);
+            if ((gpu_camera & 4u) == 0u && distance(result, motion) > max(reach, 32.0)) {
+                result = motion;
+            }
         }
     }
     imageStore(motion_img, pixel, vec4(result, 0.0, 0.0));
